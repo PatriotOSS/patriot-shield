@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "patriot-shield"
+version = "0.6.0"
+description = "Local-first, zero-download pre-flight security scanner for GGUF, SafeTensors, Pickle, Modelfiles, and Hugging Face model packages."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [
+    { name = "PatriotOSS Contributors" }
+]
+keywords = ["llm", "security", "gguf", "safetensors", "huggingface", "supply-chain", "ai-security", "agent-security"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.scripts]
+patriot-shield = "patriot_shield.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/PatriotOSS/patriot-shield"
+Repository = "https://github.com/PatriotOSS/patriot-shield"
+
+[tool.setuptools.packages.find]
+include = ["patriot_shield*"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
