@@ -8,7 +8,7 @@
 [![Zero Dependencies](https://img.shields.io/badge/Core_Deps-Zero_(stdlib_only)-2ea44f.svg)](pyproject.toml)
 [![MSAF v1.0](https://img.shields.io/badge/Report_Schema-MSAF_v1.0_%2B_SARIF_2.1-6f42c1.svg)](#msaf-v10-report-format)
 
-<img width="1344" height="756" alt="Patriot Shield banner" src="assets/patriot-shield-banner.png" />
+<img width="1672" height="941" alt="image" src="https://github.com/user-attachments/assets/de44cb8e-4d15-46a3-b0fb-971653a7fd0c" />
 
 ---
 
