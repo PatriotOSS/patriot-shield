@@ -141,6 +141,7 @@ def _emit_report(report: AssessmentReport, args: argparse.Namespace) -> int:
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
+    effective_max_ggufs = 0 if args.all_ggufs else args.max_ggufs
     report = scan_target(
         args.target,
         base_ref=args.base,
@@ -149,7 +150,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         hash_weights=args.hash_weights,
         run_external=args.external,
         token=args.token,
-        max_ggufs=args.max_ggufs,
+        max_ggufs=effective_max_ggufs,
     )
     return _emit_report(report, args)
 
@@ -234,10 +235,10 @@ def _cmd_diff_template(args: argparse.Namespace) -> int:
     return 2 if any(f.severity in ("CRITICAL", "HIGH") for f in findings) else 0
 
 
-def _positive_int(value: str) -> int:
+def _non_negative_int(value: str) -> int:
     n = int(value)
-    if n < 1:
-        raise argparse.ArgumentTypeError("must be 1 or more")
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be 0 (unlimited) or a positive integer")
     return n
 
 
@@ -265,7 +266,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--hash-weights", action="store_true", help="Compute full SHA-256 of large local weight files (>50 MiB).")
     p_scan.add_argument("--external", action="store_true", help="Also run installed third-party scanners (modelaudit, gguf-radar, fickling, modelscan).")
     p_scan.add_argument("--token", help="Optional Hugging Face API token (defaults to HF_TOKEN env var).")
-    p_scan.add_argument("--max-ggufs", type=_positive_int, default=8, help="Max remote GGUF files to sample per HF repo (default: 8).")
+    p_scan.add_argument(
+        "--max-ggufs",
+        type=_non_negative_int,
+        default=8,
+        help="Max remote GGUF files to sample per HF repo (default: 8; pass 0 for unlimited).",
+    )
+    p_scan.add_argument(
+        "--all-ggufs",
+        action="store_true",
+        help="Sweep every GGUF file in a remote Hugging Face repository (equivalent to --max-ggufs 0).",
+    )
     p_scan.add_argument("--format", choices=["text", "json", "md", "sarif"], default="text", help="Stdout report format.")
     p_scan.add_argument("--json", help="Write MSAF v1.0 JSON report to path.")
     p_scan.add_argument("--md", help="Write Markdown report to path.")

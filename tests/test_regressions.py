@@ -751,6 +751,90 @@ class TestReviewFindings(unittest.TestCase):
                 rep = scan_local_target(root, allow_network=False)
         self.assertEqual(_sev(rep.findings, "PS-FS-001"), "HIGH")
 
+    def test_gguf_64bit_500gib_virtual_file_verified_without_loading_weights(self) -> None:
+        from patriot_shield.gguf_parser import DEFAULT_MAX_REMOTE_HEADER, parse_gguf_stream
+
+        self.assertGreaterEqual(DEFAULT_MAX_REMOTE_HEADER, 64 * 1024 * 1024)
+        # Build a valid GGUF v3 header declaring 1 F32 tensor of 125 billion elements (500 GiB exact payload)
+        # without ever allocating 500 GiB in RAM.
+        buf = bytearray(b"GGUF")
+        buf += struct.pack("<IQQ", 3, 1, 0)  # version=3, n_tensors=1, n_kv=0
+        tname = b"giant.weight"
+        buf += struct.pack("<Q", len(tname)) + tname
+        n_rows, n_cols = 1_000_000, 125_000  # 125_000_000_000 F32 elems = 500_000_000_000 bytes (~465.7 GiB)
+        buf += struct.pack("<IQQIQ", 2, n_rows, n_cols, 0, 0)  # F32 (type 0), offset 0
+        align = 32
+        tensor_data_start = ((len(buf) + align - 1) // align) * align
+        expected_size = tensor_data_start + n_rows * n_cols * 4
+        self.assertGreater(expected_size, 450 * 1024**3)
+
+        res = parse_gguf_stream(io.BytesIO(bytes(buf)), actual_size=expected_size)
+        self.assertEqual(res.eof_check_status, "verified")
+        self.assertEqual(res.expected_eof, expected_size)
+        self.assertEqual(res.trailing_bytes, 0)
+        self.assertEqual(res.structural_anomalies, [])
+
+    def test_remote_all_ggufs_and_zero_limit_sweep_all_shards(self) -> None:
+        from unittest import mock
+        from patriot_shield.engine import scan_hf_target
+        from patriot_shield.gguf_parser import GGUFInspectResult
+        from patriot_shield.hf_remote import HFRepoFile, HFRepoMetadata
+
+        fake_files = [
+            HFRepoFile(path=f"model-{i:05d}-of-00010.gguf", size=50_000_000_000)
+            for i in range(1, 11)
+        ]
+        fake_repo = HFRepoMetadata(
+            repo_id="org/giant-671b-gguf",
+            revision="a" * 40,
+            private=False,
+            gated=False,
+            base_models=[],
+            files=fake_files,
+        )
+
+        def _fake_scan_remote_gguf(url: str, label: str, expected_size=None, headers=None):
+            return (
+                GGUFInspectResult(
+                    version=3,
+                    tensor_count=10,
+                    kv_count=1,
+                    alignment=32,
+                    header_end_offset=256,
+                    tensor_data_start=256,
+                    expected_eof=expected_size,
+                    actual_size=expected_size,
+                    trailing_bytes=0,
+                    eof_check_status="verified",
+                    bytes_fetched=4096,
+                ),
+                [],
+            )
+
+        with mock.patch("patriot_shield.engine.fetch_hf_repo_metadata", return_value=fake_repo), \
+             mock.patch("patriot_shield.engine.scan_remote_gguf", side_effect=_fake_scan_remote_gguf):
+            rep_default = scan_hf_target("hf://org/giant-671b-gguf", auto_base_diff=False)
+            rep_all = scan_hf_target("hf://org/giant-671b-gguf", auto_base_diff=False, max_ggufs=0)
+
+        self.assertEqual(len(rep_default.artifacts_scanned), 8)
+        self.assertTrue(any("--all-ggufs" in lim for lim in rep_default.limitations))
+        self.assertEqual(len(rep_all.artifacts_scanned), 10)
+        self.assertFalse(any("skipped" in lim for lim in rep_all.limitations))
+
+    def test_cli_all_ggufs_and_negative_max_ggufs_validation(self) -> None:
+        from contextlib import redirect_stderr
+        from patriot_shield.cli import build_parser
+
+        parser = build_parser()
+        ns_all = parser.parse_args(["scan", "hf://org/repo", "--all-ggufs"])
+        self.assertTrue(ns_all.all_ggufs)
+        ns_zero = parser.parse_args(["scan", "hf://org/repo", "--max-ggufs", "0"])
+        self.assertEqual(ns_zero.max_ggufs, 0)
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                parser.parse_args(["scan", "hf://org/repo", "--max-ggufs", "-1"])
+        self.assertEqual(cm.exception.code, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,7 +29,7 @@ MAX_TENSOR_COUNT = 500_000
 MAX_STRING_BYTES = 16 * 1024 * 1024
 MAX_ARRAY_LEN = 2_000_000
 MAX_ARRAY_DEPTH = 4
-DEFAULT_MAX_REMOTE_HEADER = 32 * 1024 * 1024  # 32 MiB hard safety cap
+DEFAULT_MAX_REMOTE_HEADER = 64 * 1024 * 1024  # 64 MiB hard safety cap (stops early at actual header end)
 
 SCALAR_FORMATS: dict[int, str] = {
     0: "<B",   # UINT8

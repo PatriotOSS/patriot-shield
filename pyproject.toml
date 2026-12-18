@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "patriot-shield"
-version = "0.6.0"
+version = "0.6.1"
 description = "Local-first, zero-download pre-flight security scanner for GGUF, SafeTensors, Pickle, Modelfiles, and Hugging Face model packages."
 readme = "README.md"
 license = { text = "Apache-2.0" }

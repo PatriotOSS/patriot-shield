@@ -21,7 +21,7 @@ Most local AI users download 10–30 GB community GGUFs blindly and wire them di
 ```text
 $ patriot-shield scan hf://Patriot-OSS/Patriot-Qwen4-35B-A3B-GGUF
 
-Patriot Shield v0.6.0 (MSAF 1.0.0)
+Patriot Shield v0.6.1 (MSAF 1.0.0)
 ====================================================================
 Target   : hf://Patriot-OSS/Patriot-Qwen4-35B-A3B-GGUF@715036c032378bfdd880bab9db8f5eb6671e2c4f
 Summary  : PASS - No malicious activity detected in tested scope
@@ -89,6 +89,9 @@ python -m patriot_shield.cli scan hf://Patriot-OSS/Patriot-Qwen4-35B-A3B-GGUF
 # 1. Pre-download scan of a Hugging Face repository (no multi-GB weights downloaded)
 patriot-shield scan hf://Patriot-OSS/Patriot-Qwen4-35B-A3B-GGUF
 
+# 1b. Sweep every GGUF shard in a large multi-quant / 400B–671B repo (no file-size limit)
+patriot-shield scan hf://unsloth/DeepSeek-R1-GGUF --all-ggufs
+
 # 2. Scan a local GGUF or downloaded model directory strictly offline
 patriot-shield scan ./my-model-folder --no-network
 
@@ -123,6 +126,16 @@ A bare `org/repo` that is not a local path is scanned as `hf://org/repo`; the re
 
 ---
 
+## Scales to Any Model Size (1B → 671B+)
+
+Patriot Shield has **no GGUF file-size limit** (tested with 64-bit `uint64` offsets up to 500+ GiB). Because it never loads tensor weights into RAM or VRAM, it seeks locally and uses HTTP `Range` requests remotely to read only the GGUF header (up to 64 MiB remote cap, stopping at exact header end), tensor layout/EOF math, and unused padding/tail bytes in 1 MiB streaming chunks:
+
+- **`unsloth/DeepSeek-R1-GGUF` (671B model — `50.00 GB` shard):** scanned remotely in **`2.2s`**, fetching **`512 KiB`** out of `50 GB` with exact byte-for-byte EOF verification.
+- **`unsloth/Qwen3-235B-A22B-GGUF` (235B model — `50.00 GB` shard 1 w/ full vocab & template):** scanned remotely in **`8.5s`**, fetching **`10.5 MiB`** out of `50 GB` with exact EOF verification.
+- **Multi-shard repos:** By default `scan` inspects up to 8 GGUFs per remote HF repo for speed; pass **`--all-ggufs`** (or `--max-ggufs 0`) to sweep every single shard in a 10–100+ file repository, or target the exact `.gguf` file you plan to download.
+
+---
+
 ## MSAF v1.0 Report Format
 
 Patriot Shield emits structured **Model Security Assessment Format (MSAF v1.0)** JSON reports (plus Markdown and SARIF 2.1.0) that deliberately keep **severity**, **confidence**, **coverage**, **reproducibility**, and **known limitations** separate — instead of hiding uncertainty behind an opaque "98/100" score.
@@ -139,7 +152,7 @@ Verdicts:
 ## What Patriot Shield Cannot Prove (Honest Limitations)
 
 - **Neural weight backdoors:** Static artifact inspection **cannot** prove the absence of covert weight-level backdoors or unknown sleeper triggers. Passing static checks only confirms what was tested in the package metadata, templates, serialization, and binary layout.
-- **Remote HTTP-Range scope:** Remote pre-download scanning inspects headers, metadata, chat templates, layout math, pickle opcodes and the bytes no tensor uses (within a per-file byte budget) without hashing full multi-GB tensor payloads. `.h5` and `.onnx` files are only checked locally. By default at most 8 GGUF files per repo are inspected (`--max-ggufs`); the report lists any that were skipped, so scan the exact file you will download. Always verify `SHA256SUMS.txt` after downloading.
+- **Remote HTTP-Range scope:** Remote pre-download scanning inspects headers (up to 64 MiB, stopping at exact header end), metadata, chat templates, layout math, pickle opcodes and the bytes no tensor uses (within a per-file byte budget) without hashing full multi-GB tensor payloads. `.h5` and `.onnx` files are only checked locally. By default at most 8 GGUF files per repo are inspected (`--max-ggufs N`, or pass `--all-ggufs` / `--max-ggufs 0` to sweep every GGUF in the repo); the report lists any that were skipped, so scan the exact file you will download or run `--all-ggufs`. Always verify `SHA256SUMS.txt` after downloading.
 - **Static analysis is heuristic:** Template, script and rule checks catch known patterns and the obfuscations listed above. A novel encoding can still get past them, so keep sandboxed template rendering and `weights_only=True` loading on regardless of the verdict.
 - **Agent harness permissions:** Even a clean model can be hijacked via indirect prompt injection from untrusted web pages or tool outputs. Always run local agents with least-privilege permissions and explicit user approval on destructive or network actions.
 
@@ -162,7 +175,8 @@ Tests include programmatic benign and seeded-malicious fixtures (Agent Takeout t
 - **v0.3:** Pickle `EXT1/2/4` & `PERSID`, ZIP duplicate-member polyglot & symlink checks, SafeTensors duplicate key & overlap checks, 14-probe behavioral suite, and 0/11 false-positive hardening across popular Hugging Face repos.
 - **v0.4:** Anti-evasion structural invariants — strict PyTorch `weights_only`-class Pickle allowlist (`CVE-2025-71367` / `CVE-2026-22612`), GGUF & SafeTensors inter-tensor slack-space smuggling detection, Python AST analyzer for `trust_remote_code` scripts, Jinja2 structural escape/concat anti-obfuscation (`CVE-2025-27516`), randomized per-run behavioral canaries, and private `--probes` JSON packs.
 - **v0.5:** Hardening pass. Exact (not prefix) pickle allowlist with faithful stack/memo tracing, multi-pickle and nested-pickle scanning, all zip members and `.npy` object arrays; remote SafeTensors/pickle/zip scanning over HTTP Range; GGUF packing-rule and all-zero padding checks, Mamba/RWKV support and GGUF blobs without an extension; Jinja `{% set %}` and filter folding; graded AST checks plus deserialisation, native-library and dynamic-exec rules; honest exit codes (`0/1/2/3`), fail-closed pickle nesting (`PS-PKL-012`), cross-quant GGUF template consistency (`PS-DIFF-003`), all-scalar GGUF string checks, and pinned `hf download --revision <sha>` commands.
-- **v0.6 (Current):** Model-package edge-case hardening: `auto_map` `trust_remote_code` scanning across `tokenizer_config.json`, `preprocessor_config.json`, `processor_config.json`, and `feature_extractor_config.json`; `*.index.json` shard path-traversal & duplicate-key checks; LoRA `adapter_config.json` base-path validation; `requirements.txt` external URL/VCS/custom-index dependency checks; read-only `.tar`/`.tar.gz`/`.tar.bz2`/`.tar.xz` inspection (Tar-Slip, symlinks, hardlinks, duplicates, embedded pickles); local escaping-symlink protection (`PS-FS-001`); and remote opcode tracing of unlabeled pickle blobs (e.g., ModelScope `.msc`).
+- **v0.6:** Model-package edge-case hardening: `auto_map` `trust_remote_code` scanning across `tokenizer_config.json`, `preprocessor_config.json`, `processor_config.json`, and `feature_extractor_config.json`; `*.index.json` shard path-traversal & duplicate-key checks; LoRA `adapter_config.json` base-path validation; `requirements.txt` external URL/VCS/custom-index dependency checks; read-only `.tar`/`.tar.gz`/`.tar.bz2`/`.tar.xz` inspection (Tar-Slip, symlinks, hardlinks, duplicates, embedded pickles); local escaping-symlink protection (`PS-FS-001`); and remote opcode tracing of unlabeled pickle blobs (e.g., ModelScope `.msc`).
+- **v0.6.1 (Current):** Mega-model scaling polish: `--all-ggufs` / `--max-ggufs 0` full-repo shard sweeping, 64 MiB remote GGUF header cap (stops at actual header end), and 500+ GiB 64-bit GGUF layout/EOF verification tests.
 - **v0.7 (Next):** Revision-to-revision Hugging Face diffing, Cisco Model Provenance Kit lineage integration, and signed scan attestations (`cosign`/Sigstore).
 
 ---

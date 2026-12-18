@@ -719,7 +719,7 @@ def scan_hf_target(
 
             # 1. Remote HTTP-Range GGUF header + EOF inspection (no full download!)
             if ext == ".gguf":
-                if ggufs_scanned >= max_ggufs:
+                if max_ggufs > 0 and ggufs_scanned >= max_ggufs:
                     ggufs_skipped += 1
                     continue
                 ggufs_scanned += 1
@@ -925,7 +925,7 @@ def scan_hf_target(
         report.limitations.append(f"{len(unsniffed)} other file(s) were not opened (e.g. {', '.join(unsniffed[:3])}).")
     if ggufs_skipped > 0:
         report.coverage["gguf_remote_http_range_header_and_eof"] = (
-            f"executed ({ggufs_scanned}/{total_ggufs_in_repo} GGUFs; pass --max-ggufs {total_ggufs_in_repo} or target one file)"
+            f"executed ({ggufs_scanned}/{total_ggufs_in_repo} GGUFs; pass --all-ggufs or target one file)"
         )
         subject.metadata["ggufs_scanned"] = ggufs_scanned
         subject.metadata["ggufs_total"] = total_ggufs_in_repo
@@ -933,7 +933,7 @@ def scan_hf_target(
             0,
             f"Only {ggufs_scanned} of {total_ggufs_in_repo} GGUF files were inspected ({ggufs_skipped} skipped); "
             f"the verdict covers those files only. Scan the exact file you will download "
-            f"(hf://{repo.repo_id}/<file>.gguf) or pass --max-ggufs {total_ggufs_in_repo}.",
+            f"(hf://{repo.repo_id}/<file>.gguf) or pass --all-ggufs (or --max-ggufs {total_ggufs_in_repo}).",
         )
         report.coverage["gguf_files_inspected"] = f"{ggufs_scanned} of {total_ggufs_in_repo}"
 
