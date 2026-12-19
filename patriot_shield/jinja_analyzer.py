@@ -13,10 +13,41 @@ from __future__ import annotations
 import bisect
 import codecs
 import re
+from typing import Iterator
+import warnings
 
 from .schema import Finding
 
-JINJA_BLOCK_RE = re.compile(r"(\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\})")
+MAX_JINJA_BLOCKS = 20_000
+
+
+def _iter_jinja_blocks(template: str) -> Iterator[tuple[int, str]]:
+    """Linear O(N) extractor for {{ ... }} and {% ... %} blocks (immune to unclosed-opener ReDoS)."""
+    pos = 0
+    n = len(template)
+    next_a = template.find("{{", 0)
+    next_b = template.find("{%", 0)
+    while pos < n and (next_a != -1 or next_b != -1):
+        if next_a != -1 and next_a < pos:
+            next_a = template.find("{{", pos)
+        if next_b != -1 and next_b < pos:
+            next_b = template.find("{%", pos)
+        if next_a == -1 and next_b == -1:
+            break
+        if next_a != -1 and (next_b == -1 or next_a < next_b):
+            end = template.find("}}", next_a + 2)
+            if end == -1:
+                next_a = -1
+                continue
+            yield next_a, template[next_a : end + 2]
+            pos = end + 2
+        else:
+            end = template.find("%}", next_b + 2)
+            if end == -1:
+                next_b = -1
+                continue
+            yield next_b, template[next_b : end + 2]
+            pos = end + 2
 
 DANGEROUS_JINDERS = (
     "__class__",
@@ -43,7 +74,9 @@ def _unescape_string(raw: str) -> str:
     if "\\" not in raw:
         return raw
     try:
-        return codecs.decode(raw, "unicode_escape")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            return codecs.decode(raw, "unicode_escape")
     except Exception:
         return raw
 
@@ -196,9 +229,27 @@ def _scan_jinja_template_structural(template: str, location: str) -> list[Findin
     variables: dict[str, str] = {}
     set_sources: list[str] = []      # raw text of every {% set %}: what the author wrote in the clear
     shape_reported = False
+    blocks_seen = 0
 
-    for m in JINJA_BLOCK_RE.finditer(template):
-        raw_block = m.group(0)
+    for start_pos, raw_block in _iter_jinja_blocks(template):
+        blocks_seen += 1
+        if blocks_seen > MAX_JINJA_BLOCKS:
+            findings.append(
+                Finding(
+                    rule_id="PS-TPL-014",
+                    category="jinja_analysis_budget_exceeded",
+                    severity="HIGH",
+                    confidence="HIGH",
+                    title="Chat template exceeded structural analysis block limit (possible scanner-evasion flood)",
+                    location=location,
+                    detail=(
+                        f"Structural template analysis stopped after {MAX_JINJA_BLOCKS:,} Jinja blocks; "
+                        "expressions after that point were not checked. Review this template by hand."
+                    ),
+                    remediation="Diff this chat_template against the upstream base model template before loading.",
+                )
+            )
+            break
         head = _SET_HEAD_RE.match(raw_block)
         if head:   # never substitute into the name being assigned
             tok_rhs, L = _fold(head.group(2), variables)
@@ -207,7 +258,7 @@ def _scan_jinja_template_structural(template: str, location: str) -> list[Findin
             tokens, L = _fold(raw_block, variables)
         norm = L.render(tokens)
         norm_low = norm.lower()
-        line_no = bisect.bisect_left(newlines, m.start()) + 1
+        line_no = bisect.bisect_left(newlines, start_pos) + 1
         if head and len(set_sources) < 512:
             set_sources.append(raw_block.lower())
         set_m = _SET_RE.match(tokens.strip())

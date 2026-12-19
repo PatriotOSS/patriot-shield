@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 from pathlib import Path
@@ -20,6 +21,8 @@ from .schema import Finding
 
 MAX_SAFETENSORS_HEADER = 100 * 1024 * 1024  # 100 MiB
 MAX_PICKLE_SCAN_BYTES = 64 * 1024 * 1024    # 64 MiB of pickle opcodes per file or member
+MAX_PICKLE_OPS = 2_000_000                  # cap CPU work on 1-byte opcode floods
+MAX_PICKLE_STACK = 262_144                  # cap virtual stack depth on stack bombs
 MAX_PICKLE_NESTING = 3
 MAX_ZIP_ENTRIES = 10_000
 MAX_ZIP_UNCOMPRESSED_BYTES = 4 * 1024**3    # 4 GiB
@@ -188,6 +191,7 @@ def _trace_pickles(data: bytes | Any, depth: int = 0) -> dict[str, Any]:
     t: dict[str, Any] = {
         "ops": 0, "imports": [], "dangerous": [], "unlisted": [], "library": [], "opaque": 0,
         "ext": [], "persid": [], "error": None, "nested": [], "depth_exceeded": 0,
+        "limit_reason": None, "stack_capped": False,
     }
     buf = _CappedReader(io.BytesIO(data) if isinstance(data, (bytes, bytearray)) else data, MAX_PICKLE_SCAN_BYTES)
     t["truncated"] = False
@@ -202,9 +206,18 @@ def _trace_pickles(data: bytes | Any, depth: int = 0) -> dict[str, Any]:
         try:
             for op, arg, _pos in pickletools.genops(buf):
                 t["ops"] += 1
+                if t["ops"] > MAX_PICKLE_OPS:
+                    t["limit_reason"] = "ops"
+                    raise _ScanLimit()
                 _step(op, arg, stack, memo, t, depth)
+                if len(stack) > MAX_PICKLE_STACK:
+                    # Keep tracing remaining opcodes so payloads after stack filler are still caught.
+                    del stack[:-256]
+                    t["stack_capped"] = True
         except _ScanLimit:
             t["truncated"] = True
+            if t["limit_reason"] is None:
+                t["limit_reason"] = "bytes"
             break
         except Exception as exc:
             if first or len(t["imports"]) + len(t["dangerous"]) + len(t["unlisted"]) > before:
@@ -522,20 +535,39 @@ def scan_pickle_bytes(
             )
         )
 
-    if truncated:
+    if truncated or t["stack_capped"]:
+        reason = t["limit_reason"]
+        if reason == "ops":
+            sev = "HIGH"
+            title = "Pickle opcode count exceeded scan limit (possible scanner-evasion filler)"
+            detail = (
+                f"Stopped after {MAX_PICKLE_OPS:,} pickle opcodes; opcodes after that point were not inspected. "
+                "Legitimate checkpoints rarely exceed this opcode count; padding with no-op opcodes is a known evasion trick."
+            )
+        elif t["stack_capped"] and not truncated:
+            sev = "HIGH"
+            title = "Pickle virtual stack exceeded depth cap (stack-bomb / evasion indicator)"
+            detail = (
+                f"Virtual stack exceeded {MAX_PICKLE_STACK:,} items; remaining opcodes were still traced "
+                "with trimmed stack state, so STACK_GLOBAL resolution after the cap may be incomplete."
+            )
+        else:
+            sev = "MEDIUM"
+            title = "Pickle stream larger than the scan limit; only the start was inspected"
+            detail = (
+                f"Inspected the first {MAX_PICKLE_SCAN_BYTES:,} bytes of pickle opcodes"
+                + (f" in a {total_size:,}-byte file" if total_size else "")
+                + "; callables referenced after that point were not checked."
+            )
         findings.append(
             Finding(
                 rule_id="PS-PKL-009",
                 category="pickle_partially_scanned",
-                severity="MEDIUM",
+                severity=sev,
                 confidence="HIGH",
-                title="Pickle stream larger than the scan limit; only the start was inspected",
+                title=title,
                 location=location,
-                detail=(
-                    f"Inspected the first {MAX_PICKLE_SCAN_BYTES:,} bytes of pickle opcodes"
-                    + (f" in a {total_size:,}-byte file" if total_size else "")
-                    + "; callables referenced after that point were not checked."
-                ),
+                detail=detail,
                 remediation="Do not load with pickle.load / torch.load(weights_only=False); prefer SafeTensors or GGUF.",
                 owasp_llm="LLM04:2025 Supply Chain",
             )
@@ -1121,7 +1153,8 @@ def scan_zip_archive(
                         )
                     )
 
-                if nm.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", nm) or ".." in Path(nm).parts:
+                norm_nm = nm.replace("\\", "/")
+                if nm.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", nm) or ".." in Path(norm_nm).parts:
                     findings.append(
                         Finding(
                             rule_id="PS-ZIP-003",
@@ -1154,33 +1187,101 @@ def scan_zip_archive(
                 ext = Path(low).suffix
                 if info.is_dir() or _is_raw_tensor_storage(low):
                     continue
-                with zf.open(info) as member:
-                    head = member.read(max(2, len(b"\x93NUMPY")))
-                if low.endswith((".pkl", ".pickle")) or _is_pickle_start(head):
-                    with zf.open(info) as member:
-                        pmeta, pfindings = scan_pickle_bytes(member, f"{name}:{nm}", total_size=info.file_size)
-                    meta["pickled_members"] = meta.get("pickled_members", 0) + 1
-                    findings.extend(pfindings)
-                elif ext == ".npy" or head.startswith(b"\x93NUMPY"):
-                    with zf.open(info) as member:
-                        findings.extend(_scan_npy_stream(member, f"{name}:{nm}", info.file_size))
-                elif ext in BIN_EXTS and not is_pytorch_zip:
+                pickle_capable = is_pytorch_zip or name.lower().endswith((".npz", ".keras", ".pt", ".pth", ".ckpt", ".bin"))
+                member_err_sev = "HIGH" if pickle_capable else "MEDIUM"
+                if info.header_offset < 0 or info.header_offset >= comp:
                     findings.append(
                         Finding(
-                            rule_id="PS-ZIP-005",
-                            category="archive_executable",
-                            severity="MEDIUM",
+                            rule_id="PS-ZIP-000",
+                            category="zip_parse_error",
+                            severity=member_err_sev,
                             confidence="HIGH",
-                            title="Executable binary bundled inside archive",
+                            title="ZIP entry declares out-of-bounds header offset",
                             location=f"{name}:{nm}",
-                            detail=f"Contains binary file `{nm}` ({info.file_size:,} bytes).",
-                            remediation="Verify authenticity and code signature before running.",
+                            detail=f"Central directory offset {info.header_offset} is outside the {comp:,}-byte archive.",
+                            remediation="Do not extract malformed archive.",
                         )
                     )
-                elif ext in SCRIPT_EXTS and info.file_size <= 512_000:
-                    txt = zf.read(info).decode("utf-8", errors="replace")
-                    findings.extend(run_pattern_rules(txt, f"{name}:{nm}", SCRIPT_RULES))
-                    findings.extend(check_hidden_unicode(txt, f"{name}:{nm}"))
+                    continue
+                try:
+                    with zf.open(info) as member:
+                        head = member.read(max(2, len(b"\x93NUMPY")))
+                    if low.endswith((".pkl", ".pickle")) or _is_pickle_start(head):
+                        with zf.open(info) as member:
+                            pmeta, pfindings = scan_pickle_bytes(member, f"{name}:{nm}", total_size=info.file_size)
+                        meta["pickled_members"] = meta.get("pickled_members", 0) + 1
+                        findings.extend(pfindings)
+                    elif ext == ".npy" or head.startswith(b"\x93NUMPY"):
+                        with zf.open(info) as member:
+                            findings.extend(_scan_npy_stream(member, f"{name}:{nm}", info.file_size))
+                    elif ext in BIN_EXTS and not is_pytorch_zip:
+                        findings.append(
+                            Finding(
+                                rule_id="PS-ZIP-005",
+                                category="archive_executable",
+                                severity="MEDIUM",
+                                confidence="HIGH",
+                                title="Executable binary bundled inside archive",
+                                location=f"{name}:{nm}",
+                                detail=f"Contains binary file `{nm}` ({info.file_size:,} bytes).",
+                                remediation="Verify authenticity and code signature before running.",
+                            )
+                        )
+                    elif ext in SCRIPT_EXTS:
+                        with zf.open(info) as member:
+                            raw_script = member.read(512_001)
+                        if len(raw_script) > 512_000 or info.file_size > 512_000:
+                            findings.append(
+                                Finding(
+                                    rule_id="PS-ZIP-008",
+                                    category="zip_oversized_script_member",
+                                    severity="MEDIUM",
+                                    confidence="HIGH",
+                                    title="Archive script member exceeded 512 KiB inspection cap (only prefix scanned)",
+                                    location=f"{name}:{nm}",
+                                    detail=(
+                                        f"Member `{nm}` ({info.file_size:,} bytes) exceeded the 512,000-byte inspection cap; "
+                                        "only the leading 512,000 bytes were scanned."
+                                    ),
+                                    remediation="Inspect the full script manually before extracting or running.",
+                                    mitre_atlas="AML.T0010",
+                                    owasp_llm="LLM04:2025 Supply Chain",
+                                )
+                            )
+                            raw_script = raw_script[:512_000]
+                        txt = raw_script.decode("utf-8", errors="replace")
+                        findings.extend(run_pattern_rules(txt, f"{name}:{nm}", SCRIPT_RULES))
+                        findings.extend(check_hidden_unicode(txt, f"{name}:{nm}"))
+                except OSError as exc:
+                    if exc.errno != errno.EINVAL:
+                        raise
+                    findings.append(
+                        Finding(
+                            rule_id="PS-ZIP-000",
+                            category="zip_parse_error",
+                            severity=member_err_sev,
+                            confidence="MEDIUM",
+                            title="Failed to inspect ZIP member cleanly",
+                            location=f"{name}:{nm}",
+                            detail=str(exc),
+                            remediation="Verify archive integrity; unreadable members can hide scanner-evasion payloads.",
+                        )
+                    )
+                    continue
+                except Exception as exc:
+                    findings.append(
+                        Finding(
+                            rule_id="PS-ZIP-000",
+                            category="zip_parse_error",
+                            severity=member_err_sev,
+                            confidence="MEDIUM",
+                            title="Failed to inspect ZIP member cleanly",
+                            location=f"{name}:{nm}",
+                            detail=f"{type(exc).__name__}: {exc}",
+                            remediation="Verify archive integrity; unreadable members can hide scanner-evasion payloads.",
+                        )
+                    )
+                    continue
 
             if dup_names:
                 has_exec_dup = any(
@@ -1204,8 +1305,21 @@ def scan_zip_archive(
                         owasp_llm="LLM04:2025 Supply Chain",
                     )
                 )
-    except OSError:
-        raise   # unreadable (disk/HTTP error): reported as a scan error by the caller
+    except OSError as exc:
+        if exc.errno != errno.EINVAL:
+            raise   # real disk/HTTP/budget error: reported as a scan error by the caller
+        findings.append(
+            Finding(
+                rule_id="PS-ZIP-000",
+                category="zip_parse_error",
+                severity="MEDIUM",
+                confidence="MEDIUM",
+                title="Failed to inspect ZIP archive cleanly",
+                location=name,
+                detail=str(exc),
+                remediation="Verify archive integrity.",
+            )
+        )
     except Exception as exc:
         findings.append(
             Finding(
@@ -1354,32 +1468,133 @@ def scan_chat_template_json(text: str, location: str) -> tuple[dict[str, str], l
 # ---------------------------------------------------------------------------
 # 5. Keras (.keras / .h5) Lambda Layer RCE, ONNX Path Traversal & MCP Configs
 # ---------------------------------------------------------------------------
-def scan_keras_file(path: Path) -> tuple[dict[str, Any], list[Finding]]:
-    """Inspect Keras .keras (ZIP) or .h5 (HDF5) models for arbitrary-code Lambda layers."""
-    findings: list[Finding] = []
-    meta: dict[str, Any] = {"format": "keras", "size_bytes": path.stat().st_size}
-    raw_config = ""
+def _json_has_keras_lambda(obj: Any, depth: int = 0) -> bool:
+    if depth > 64:
+        raise ValueError("Keras config.json nesting depth exceeded 64")
+    if isinstance(obj, dict):
+        if obj.get("class_name") == "Lambda":
+            return True
+        return any(_json_has_keras_lambda(v, depth + 1) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_json_has_keras_lambda(item, depth + 1) for item in obj)
+    return False
 
-    if zipfile.is_zipfile(path):
+
+def scan_keras_file(
+    path: Path,
+    *,
+    fileobj: Any = None,
+    size: int | None = None,
+    name: str | None = None,
+) -> tuple[dict[str, Any], list[Finding]]:
+    """Inspect Keras .keras (ZIP) or .h5 (HDF5) models for arbitrary-code Lambda layers.
+
+    `fileobj`/`size`/`name` let the remote scanner pass an HTTP Range reader for `.keras` zips.
+    """
+    findings: list[Finding] = []
+    label = name or path.name
+    actual_size = size if size is not None else path.stat().st_size
+    meta: dict[str, Any] = {"format": "keras", "size_bytes": actual_size}
+    lambda_found = False
+
+    if fileobj is not None:
+        fileobj.seek(0)
+        is_zip = zipfile.is_zipfile(fileobj)
+        fileobj.seek(0)
+    else:
+        is_zip = zipfile.is_zipfile(path)
+
+    if is_zip:
         meta["container"] = "keras_zip"
-        zmeta, zfindings = scan_zip_archive(path)
+        zmeta, zfindings = scan_zip_archive(
+            label if fileobj is not None else path,
+            fileobj=fileobj,
+            size=actual_size,
+        )
         meta.update(zmeta)
         findings.extend(zfindings)
         try:
-            with zipfile.ZipFile(path, "r") as zf:
-                for nm in zf.namelist():
-                    if nm.endswith("config.json"):
-                        raw_config = zf.read(nm)[:4 * 1024 * 1024].decode("utf-8", errors="replace")
-                        break
-        except Exception:
-            pass
+            if fileobj is not None:
+                fileobj.seek(0)
+            with zipfile.ZipFile(fileobj if fileobj is not None else path, "r") as zf:
+                # Inspect exact root config.json first and all other config.json members (defeats decoy assets/config.json)
+                cfg_infos = [
+                    info for info in zf.infolist()
+                    if info.filename.replace("\\", "/") == "config.json"
+                    or info.filename.replace("\\", "/").endswith("/config.json")
+                ]
+                cfg_infos.sort(key=lambda i: (i.filename.replace("\\", "/") != "config.json", i.filename))
+                for info in cfg_infos:
+                    raw_config = ""
+                    try:
+                        with zf.open(info) as cf:
+                            raw_config = cf.read(4 * 1024 * 1024).decode("utf-8", errors="replace")
+                        parsed = json.loads(raw_config)
+                        if _json_has_keras_lambda(parsed):
+                            lambda_found = True
+                            break
+                    except Exception as exc:
+                        if re.search(r'"class_name"\s*:\s*"Lambda"', raw_config):
+                            lambda_found = True
+                            break
+                        findings.append(
+                            Finding(
+                                rule_id="PS-KRS-002",
+                                category="keras_config_unreadable",
+                                severity="HIGH",
+                                confidence="HIGH",
+                                title="Keras archive config.json could not be parsed for Lambda layer inspection",
+                                location=f"{label}:{info.filename}",
+                                detail=f"Could not read or parse `{info.filename}` ({type(exc).__name__}: {exc}); Lambda layer RCE was not ruled out.",
+                                remediation="Do not load this Keras archive with safe_mode=False; inspect config.json manually.",
+                                mitre_atlas="AML.T0010",
+                                owasp_llm="LLM04:2025 Supply Chain",
+                            )
+                        )
+        except OSError as exc:
+            if exc.errno != errno.EINVAL:
+                raise
+            findings.append(
+                Finding(
+                    rule_id="PS-KRS-002",
+                    category="keras_config_unreadable",
+                    severity="HIGH",
+                    confidence="HIGH",
+                    title="Keras archive could not be opened for Lambda layer inspection",
+                    location=label,
+                    detail=str(exc),
+                    remediation="Do not load this Keras archive with safe_mode=False.",
+                    mitre_atlas="AML.T0010",
+                    owasp_llm="LLM04:2025 Supply Chain",
+                )
+            )
+        except Exception as exc:
+            findings.append(
+                Finding(
+                    rule_id="PS-KRS-002",
+                    category="keras_config_unreadable",
+                    severity="HIGH",
+                    confidence="HIGH",
+                    title="Keras archive could not be inspected for Lambda layers",
+                    location=label,
+                    detail=f"{type(exc).__name__}: {exc}",
+                    remediation="Do not load this Keras archive with safe_mode=False.",
+                    mitre_atlas="AML.T0010",
+                    owasp_llm="LLM04:2025 Supply Chain",
+                )
+            )
     else:
         meta["container"] = "hdf5_or_raw"
-        # Scan up to 4 MiB of header/attribute JSON inside HDF5 for serialized Lambda layers
-        chunk = path.read_bytes()[:4 * 1024 * 1024]
+        # Scan up to 4 MiB of header/attribute JSON inside HDF5 for serialized Lambda layers (never loads full file)
+        with (contextlib.nullcontext(fileobj) if fileobj is not None else path.open("rb")) as f:
+            if fileobj is not None:
+                f.seek(0)
+            chunk = f.read(4 * 1024 * 1024)
         raw_config = chunk.decode("latin-1", errors="ignore")
+        if raw_config and re.search(r'"class_name"\s*:\s*"(?:Lambda|Lamb\\u0064a)"', raw_config):
+            lambda_found = True
 
-    if raw_config and re.search(r'"class_name"\s*:\s*"Lambda"', raw_config):
+    if lambda_found:
         findings.append(
             Finding(
                 rule_id="PS-KRS-001",
@@ -1387,7 +1602,7 @@ def scan_keras_file(path: Path) -> tuple[dict[str, Any], list[Finding]]:
                 severity="CRITICAL",
                 confidence="HIGH",
                 title="Keras Lambda layer embeds executable Python bytecode",
-                location=path.name,
+                location=label,
                 detail=(
                     "Model config declares a Keras `Lambda` layer. Deserializing Lambda layers executes embedded "
                     "marshaled Python bytecode when safe_mode=False or on legacy Keras loaders."
@@ -1406,7 +1621,8 @@ def scan_onnx_file(path: Path) -> tuple[dict[str, Any], list[Finding]]:
     findings: list[Finding] = []
     size = path.stat().st_size
     meta: dict[str, Any] = {"format": "onnx", "size_bytes": size}
-    sample = path.read_bytes()[:8 * 1024 * 1024]
+    with path.open("rb") as f:
+        sample = f.read(8 * 1024 * 1024)
     text_view = sample.decode("latin-1", errors="ignore")
 
     # ONNX TensorProto.external_data stores key="location", value="<relative or traversed path>"

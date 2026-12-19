@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from typing import Any
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
 from . import __version__
 
 USER_AGENT = f"PatriotShield/{__version__} (+https://github.com/PatriotOSS/patriot-shield)"
+_RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
+_RETRY_BACKOFFS = (0.5, 1.5)
 
 
 class _SameHostAuthRedirect(urllib.request.HTTPRedirectHandler):
@@ -36,8 +40,30 @@ class _SameHostAuthRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_SameHostAuthRedirect)
 
 
-def urlopen(req: urllib.request.Request | str, *, timeout: float) -> Any:
-    """urllib.request.urlopen with the off-host credential stripping above."""
+def _retry_delay(exc: urllib.error.HTTPError, attempt: int) -> float:
+    ra = exc.headers.get("Retry-After") if exc.headers else None
+    if ra:
+        try:
+            return max(0.01, min(float(ra.strip()), 3.0))
+        except ValueError:
+            pass
+    return _RETRY_BACKOFFS[min(attempt, len(_RETRY_BACKOFFS) - 1)]
+
+
+def urlopen(req: urllib.request.Request | str, *, timeout: float, retries: int = 2) -> Any:
+    """urllib.request.urlopen with off-host credential stripping and bounded GET/HEAD retry on 429/5xx."""
     if isinstance(req, urllib.request.Request) and not req.has_header("User-agent"):
         req.add_header("User-Agent", USER_AGENT)
-    return _OPENER.open(req, timeout=timeout)
+    method = req.get_method().upper() if isinstance(req, urllib.request.Request) else "GET"
+    can_retry = method in ("GET", "HEAD")
+    attempt = 0
+    while True:
+        try:
+            return _OPENER.open(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if not can_retry or exc.code not in _RETRYABLE_STATUS or attempt >= retries:
+                raise
+            delay = _retry_delay(exc, attempt)
+            exc.close()
+            time.sleep(delay)
+            attempt += 1

@@ -35,6 +35,7 @@ class HFRepoMetadata:
     base_models: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     files: list[HFRepoFile] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 def get_hf_headers(token: str | None = None) -> dict[str, str]:
@@ -122,6 +123,7 @@ def fetch_hf_repo_metadata(
 
     files: list[HFRepoFile] = []
     seen: set[str] = set()
+    warnings: list[str] = []
     # The recursive tree endpoint gives sizes and LFS sha256 OIDs, one page at a time (Link: rel="next").
     tree_url: str | None = f"{HF_API_BASE}/models/{repo_id}/tree/{urllib.parse.quote(sha, safe='')}?recursive=true"
     try:
@@ -147,8 +149,11 @@ def fetch_hf_repo_metadata(
                         blob_id=item.get("oid"),
                     )
                 )
-    except Exception:
-        pass
+    except Exception as exc:
+        warnings.append(
+            f"Hugging Face recursive /tree API fell back to model siblings list ({type(exc).__name__}: {exc}); "
+            "some file sizes or LFS SHA-256 hashes may be unavailable."
+        )
     # The model info lists every file; add any the tree did not return so nothing is silently left out.
     for sib in info.get("siblings") or []:
         name = sib.get("rfilename", "")
@@ -173,6 +178,7 @@ def fetch_hf_repo_metadata(
         base_models=base_models,
         tags=[str(t) for t in (info.get("tags") or [])],
         files=files,
+        warnings=warnings,
     )
 
 

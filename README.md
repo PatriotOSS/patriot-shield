@@ -10,6 +10,8 @@
 
 <img width="1672" height="941" alt="image" src="https://github.com/user-attachments/assets/de44cb8e-4d15-46a3-b0fb-971653a7fd0c" />
 
+> **Public Beta (`v0.6.x`):** Patriot Shield was developed privately through `v0.5` and opened publicly at `v0.6.0`. The core zero-execution detection paths and structural invariants are live and tested, but the project is under active adversarial hardening — do not treat a clean scan as a complete guarantee. See [What Patriot Shield Cannot Prove](#what-patriot-shield-cannot-prove-honest-limitations) and [SECURITY.md](SECURITY.md) for responsible disclosure of parser bugs, bypasses, or resource issues.
+
 ---
 
 ## Why Patriot Shield Exists
@@ -21,7 +23,7 @@ Most local AI users download 10–30 GB community GGUFs blindly and wire them di
 ```text
 $ patriot-shield scan hf://Patriot-OSS/Patriot-Qwen4-35B-A3B-GGUF
 
-Patriot Shield v0.6.1 (MSAF 1.0.0)
+Patriot Shield v0.6.2 (MSAF 1.0.0)
 ====================================================================
 Target   : hf://Patriot-OSS/Patriot-Qwen4-35B-A3B-GGUF@715036c032378bfdd880bab9db8f5eb6671e2c4f
 Summary  : PASS - No malicious activity detected in tested scope
@@ -176,7 +178,8 @@ Tests include programmatic benign and seeded-malicious fixtures (Agent Takeout t
 - **v0.4:** Anti-evasion structural invariants — strict PyTorch `weights_only`-class Pickle allowlist (`CVE-2025-71367` / `CVE-2026-22612`), GGUF & SafeTensors inter-tensor slack-space smuggling detection, Python AST analyzer for `trust_remote_code` scripts, Jinja2 structural escape/concat anti-obfuscation (`CVE-2025-27516`), randomized per-run behavioral canaries, and private `--probes` JSON packs.
 - **v0.5:** Hardening pass. Exact (not prefix) pickle allowlist with faithful stack/memo tracing, multi-pickle and nested-pickle scanning, all zip members and `.npy` object arrays; remote SafeTensors/pickle/zip scanning over HTTP Range; GGUF packing-rule and all-zero padding checks, Mamba/RWKV support and GGUF blobs without an extension; Jinja `{% set %}` and filter folding; graded AST checks plus deserialisation, native-library and dynamic-exec rules; honest exit codes (`0/1/2/3`), fail-closed pickle nesting (`PS-PKL-012`), cross-quant GGUF template consistency (`PS-DIFF-003`), all-scalar GGUF string checks, and pinned `hf download --revision <sha>` commands.
 - **v0.6:** Model-package edge-case hardening: `auto_map` `trust_remote_code` scanning across `tokenizer_config.json`, `preprocessor_config.json`, `processor_config.json`, and `feature_extractor_config.json`; `*.index.json` shard path-traversal & duplicate-key checks; LoRA `adapter_config.json` base-path validation; `requirements.txt` external URL/VCS/custom-index dependency checks; read-only `.tar`/`.tar.gz`/`.tar.bz2`/`.tar.xz` inspection (Tar-Slip, symlinks, hardlinks, duplicates, embedded pickles); local escaping-symlink protection (`PS-FS-001`); and remote opcode tracing of unlabeled pickle blobs (e.g., ModelScope `.msc`).
-- **v0.6.1 (Current):** Mega-model scaling polish: `--all-ggufs` / `--max-ggufs 0` full-repo shard sweeping, 64 MiB remote GGUF header cap (stops at actual header end), and 500+ GiB 64-bit GGUF layout/EOF verification tests.
+- **v0.6.1:** Mega-model scaling polish: `--all-ggufs` / `--max-ggufs 0` full-repo shard sweeping, 64 MiB remote GGUF header cap (stops at actual header end), and 500+ GiB 64-bit GGUF layout/EOF verification tests.
+- **v0.6.2 (Current):** Adversarial hardening & remote-coverage pass: bounded prefix reads for `.h5`/`.onnx` (no full-file RAM load), remote & decoy-resistant `.keras` `Lambda` JSON inspection (`PS-KRS-001`/`PS-KRS-002`), remote `.tar*`/compressed-archive visibility (`PS-ARC-001`), honest partial-scan terminal `[SCOPE]` warnings (suppressing whole-repo `Pin Cmd` when files are skipped), cross-platform ZIP backslash traversal, per-member fault isolation & oversized script capping (`PS-ZIP-008`), constant-string/nested `exec`/`eval` + null-byte/`SyntaxError`/recursion AST handling, GGUF custom-string byte budget (`PS-GGUF-014`), linear `O(N)` Jinja block tokenizer + fail-closed DoS caps across GGUF/Pickle/Jinja parsers, bounded HTTP `429`/`5xx` retry backoff, and a zero-dependency deterministic parser fuzz suite.
 - **v0.7 (Next):** Revision-to-revision Hugging Face diffing, Cisco Model Provenance Kit lineage integration, and signed scan attestations (`cosign`/Sigstore).
 
 ---

@@ -14,7 +14,7 @@ from .behavioral import load_custom_probes, run_behavioral_probes
 from .engine import scan_target
 from .gguf_parser import scan_local_gguf, scan_remote_gguf
 from .hf_remote import fetch_hf_repo_metadata, get_hf_headers, hf_resolve_url, parse_hf_target
-from .schema import _json_safe, AssessmentReport, SEVERITY_RANK
+from .schema import _json_safe, AssessmentReport, DEFAULT_LIMITATIONS, SEVERITY_RANK
 from .template_diff import compare_chat_templates, load_base_chat_template
 
 
@@ -45,7 +45,7 @@ def _render_terminal_summary(report: AssessmentReport) -> str:
     if isinstance(fetched, int) and fetched > 0:
         gguf_note = ""
         if meta.get("ggufs_total") and meta.get("ggufs_scanned"):
-            gguf_note = f" ({meta['ggufs_scanned']}/{meta['ggufs_total']} GGUFs sampled; use --max-ggufs or target a file)"
+            gguf_note = f" ({meta['ggufs_scanned']}/{meta['ggufs_total']} GGUFs sampled; use --all-ggufs or target a file)"
         lines.append(f"Fetched  : {fetched / (1024 * 1024):.2f} MiB via HTTP Range (zero full-weight download){gguf_note}")
     if d.get("template_diff"):
         td = d["template_diff"]
@@ -92,6 +92,16 @@ def _render_terminal_summary(report: AssessmentReport) -> str:
         lines.append("-" * 68)
         for err in d["errors"]:
             lines.append(f"[WARN] {err}")
+    scope_notes = [
+        lim for lim in d.get("limitations", [])
+        if lim not in DEFAULT_LIMITATIONS
+        and not lim.startswith("Behavioral probing evaluates the model inside the tested mock-tool harness;")
+        and lim != "No mock tool calls were executed on the host machine during probing."
+    ]
+    if scope_notes:
+        lines.append("-" * 68)
+        for note in scope_notes:
+            lines.append(f"[SCOPE] {note}")
     lines.append("-" * 68)
     if isinstance(beh, dict):
         lines.append("Note: Behavioral probing verifies tested mock-tool scenarios only; it cannot guarantee immunity against novel triggers.")

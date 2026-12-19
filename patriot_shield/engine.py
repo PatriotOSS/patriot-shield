@@ -801,8 +801,17 @@ def scan_hf_target(
                     report.errors.append(f"Could not inspect pickle file `{rf.path}` over HTTP Range: {exc}")
                 total_remote_bytes += rfile.bytes_fetched
 
-            # 3c. Archives (zip, Keras): central directory and pickled members over HTTP Range
-            elif ext in (".zip", ".keras") and rf.size:
+            # 3c. Archives (Keras .keras, zip): central directory, Lambda layers and pickled members over HTTP Range
+            elif ext == ".keras" and rf.size:
+                report.artifacts_scanned.append({"path": rf.path, "format": "keras", "size_bytes": rf.size})
+                rfile = RemoteRangeFile(hf_resolve_url(repo.repo_id, repo.revision, rf.path), rf.size, headers=headers)
+                try:
+                    _, kfindings = scan_keras_file(Path(rf.path), fileobj=rfile, size=rf.size, name=rf.path)
+                    report.findings.extend(kfindings)
+                except Exception as exc:
+                    report.errors.append(f"Could not inspect Keras archive `{rf.path}` over HTTP Range: {exc}")
+                total_remote_bytes += rfile.bytes_fetched
+            elif ext == ".zip" and rf.size:
                 report.artifacts_scanned.append({"path": rf.path, "format": "zip", "size_bytes": rf.size})
                 rfile = RemoteRangeFile(hf_resolve_url(repo.repo_id, repo.revision, rf.path), rf.size, headers=headers)
                 try:
@@ -814,6 +823,29 @@ def scan_hf_target(
             elif ext in (".h5", ".hdf5", ".onnx"):
                 report.artifacts_scanned.append({"path": rf.path, "format": ext.lstrip("."), "size_bytes": rf.size})
                 not_remote.append(rf.path)
+            elif (
+                low.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz"))
+                or ext in (".gz", ".bz2", ".xz", ".zst", ".7z", ".rar")
+            ):
+                report.artifacts_scanned.append({"path": rf.path, "format": "compressed_archive", "size_bytes": rf.size})
+                not_remote.append(rf.path)
+                is_unusual = ext in (".7z", ".rar")
+                report.findings.append(
+                    Finding(
+                        rule_id="PS-ARC-001",
+                        category="uninspected_compressed_archive",
+                        severity="MEDIUM" if is_unusual else "LOW",
+                        confidence="HIGH",
+                        title=f"Compressed archive ({ext or 'tar'}) was not unpacked or inspected remotely",
+                        location=rf.path,
+                        detail=(
+                            "Remote scans do not decompress archive files; anything inside was not inspected."
+                            + (" 7-Zip/RAR containers are uncommon in legitimate Hugging Face model repos." if is_unusual else "")
+                        ),
+                        remediation="Download into an isolated directory, unpack safely, and scan locally.",
+                        owasp_llm="LLM04:2025 Supply Chain",
+                    )
+                )
 
             # 4. Small text, Modelfiles, configs, chat templates, companion scripts, other JSON
             elif (
@@ -913,16 +945,42 @@ def scan_hf_target(
                         )
                     )
                     report.findings.extend(pfindings)
+                else:
+                    comp_kind = next((label for sig, label in COMPRESSED_MAGIC if head.startswith(sig)), None)
+                    if comp_kind:
+                        report.artifacts_scanned.append({"path": rf.path, "format": "compressed_archive", "size_bytes": rf.size})
+                        not_remote.append(rf.path)
+                        report.findings.append(
+                            Finding(
+                                rule_id="PS-ARC-001",
+                                category="uninspected_compressed_archive",
+                                severity="MEDIUM" if comp_kind in ("7-Zip", "RAR") else "LOW",
+                                confidence="HIGH",
+                                title=f"Compressed archive ({comp_kind}) under `{ext or '(none)'}` was not inspected remotely",
+                                location=rf.path,
+                                detail=f"`{rf.path}` starts with {comp_kind} compression magic bytes; its contents were not unpacked or checked remotely.",
+                                evidence=f"head_hex={head[:8].hex()}",
+                                remediation="Download into an isolated directory, unpack safely, and scan locally.",
+                                owasp_llm="LLM04:2025 Supply Chain",
+                            )
+                        )
         except Exception as exc:  # one unreadable or malformed file must not end the whole remote scan
             report.errors.append(f"Could not inspect `{rf.path}`: {type(exc).__name__}: {exc}")
 
     subject.metadata["remote_bytes_fetched"] = total_remote_bytes
+    for warn in repo.warnings:
+        report.limitations.insert(0, warn)
     if not_remote:
-        report.limitations.append(
-            f"Keras HDF5 / ONNX files are not inspected remotely ({', '.join(not_remote[:3])}); download and scan locally."
+        report.limitations.insert(
+            0,
+            f"Some files (.h5/.onnx/compressed archives) are not inspected remotely ({', '.join(not_remote[:3])}); "
+            "download and scan locally.",
         )
     if unsniffed:
-        report.limitations.append(f"{len(unsniffed)} other file(s) were not opened (e.g. {', '.join(unsniffed[:3])}).")
+        report.limitations.insert(
+            0,
+            f"{len(unsniffed)} other file(s) were not opened remotely (e.g. {', '.join(unsniffed[:3])}).",
+        )
     if ggufs_skipped > 0:
         report.coverage["gguf_remote_http_range_header_and_eof"] = (
             f"executed ({ggufs_scanned}/{total_ggufs_in_repo} GGUFs; pass --all-ggufs or target one file)"
@@ -936,6 +994,9 @@ def scan_hf_target(
             f"(hf://{repo.repo_id}/<file>.gguf) or pass --all-ggufs (or --max-ggufs {total_ggufs_in_repo}).",
         )
         report.coverage["gguf_files_inspected"] = f"{ggufs_scanned} of {total_ggufs_in_repo}"
+    if not specific_file and (ggufs_skipped > 0 or not_remote or unsniffed):
+        subject.metadata.pop("pinned_download_cmd", None)
+        subject.metadata["partial_remote_scope"] = True
 
     _check_cross_quant_template_consistency(report)
     effective_base = base_ref or (inferred_base if auto_base_diff else None)

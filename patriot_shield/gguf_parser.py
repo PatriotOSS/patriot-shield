@@ -29,6 +29,8 @@ MAX_TENSOR_COUNT = 500_000
 MAX_STRING_BYTES = 16 * 1024 * 1024
 MAX_ARRAY_LEN = 2_000_000
 MAX_ARRAY_DEPTH = 4
+MAX_TOTAL_SKIPPED_ELEMENTS = 5_000_000
+MAX_OTHER_STRING_BYTES = 4 * 1024 * 1024
 DEFAULT_MAX_REMOTE_HEADER = 64 * 1024 * 1024  # 64 MiB hard safety cap (stops early at actual header end)
 
 SCALAR_FORMATS: dict[int, str] = {
@@ -325,7 +327,7 @@ def _read_string(stream: Any, max_len: int = MAX_STRING_BYTES) -> str:
     return _read_exact(stream, length).decode("utf-8", errors="replace")
 
 
-def _skip_value(stream: Any, vtype: int, depth: int = 0) -> None:
+def _skip_value(stream: Any, vtype: int, depth: int = 0, *, skip_budget: list[int] | None = None) -> None:
     if depth > MAX_ARRAY_DEPTH:
         raise GGUFParseError("GGUF metadata array nesting depth exceeded safety cap")
     if vtype == 8:
@@ -340,8 +342,12 @@ def _skip_value(stream: Any, vtype: int, depth: int = 0) -> None:
         if arr_type in SCALAR_FORMATS:
             _skip_exact(stream, struct.calcsize(SCALAR_FORMATS[arr_type]) * arr_len)
         else:
+            if skip_budget is not None:
+                skip_budget[0] -= arr_len
+                if skip_budget[0] < 0:
+                    raise GGUFParseError("GGUF metadata nested array element count exceeded safety cap")
             for _ in range(arr_len):
-                _skip_value(stream, arr_type, depth + 1)
+                _skip_value(stream, arr_type, depth + 1, skip_budget=skip_budget)
     elif vtype in SCALAR_FORMATS:
         _skip_exact(stream, struct.calcsize(SCALAR_FORMATS[vtype]))
     else:
@@ -388,6 +394,9 @@ def parse_gguf_stream(
     chat_templates: dict[str, str] = {}
     extra_strings: dict[str, str] = {}
     other_scalar_strings: dict[str, str] = {}
+    other_str_bytes = 0
+    other_str_overflow = False
+    skip_budget = [MAX_TOTAL_SKIPPED_ELEMENTS]
     structural_anomalies: list[tuple[str, str, str, str]] = []
     seen_kv_keys: set[str] = set()
     dup_kv_keys: list[str] = []
@@ -420,7 +429,7 @@ def parse_gguf_stream(
                     alignment = int(val)
                 metadata[key] = int(val)
             else:
-                _skip_value(stream, vtype)
+                _skip_value(stream, vtype, skip_budget=skip_budget)
         elif key == "general.alignment":
             val = struct.unpack(SCALAR_FORMATS[vtype], _read_exact(stream, struct.calcsize(SCALAR_FORMATS[vtype])))[0]
             if 1 <= val <= 65536 and (val & (val - 1)) == 0:
@@ -434,7 +443,7 @@ def parse_gguf_stream(
             if vtype == 8:
                 chat_templates[key] = _read_string(stream)
             else:
-                _skip_value(stream, vtype)
+                _skip_value(stream, vtype, skip_budget=skip_budget)
         elif key in SUMMARY_META_KEYS:
             if vtype == 8:
                 sval = _read_string(stream, max_len=1_000_000)
@@ -445,7 +454,7 @@ def parse_gguf_stream(
                 fmt = SCALAR_FORMATS[vtype]
                 metadata[key] = struct.unpack(fmt, _read_exact(stream, struct.calcsize(fmt)))[0]
             else:
-                _skip_value(stream, vtype)
+                _skip_value(stream, vtype, skip_budget=skip_budget)
         elif vtype in (4, 5, 10, 11) and any(key.endswith(suf) for suf in arch_bounds):
             fmt = SCALAR_FORMATS[vtype]
             ival = int(struct.unpack(fmt, _read_exact(stream, struct.calcsize(fmt)))[0])
@@ -469,12 +478,27 @@ def parse_gguf_stream(
         ):
             sval = _read_string(stream, max_len=2_000_000)
             extra_strings[key] = sval
-        elif vtype == 8 and len(other_scalar_strings) < 256:
-            sval = _read_string(stream, max_len=262_144)
-            if len(sval) >= 8:
-                other_scalar_strings[key] = sval
+        elif vtype == 8:
+            if other_str_bytes < MAX_OTHER_STRING_BYTES:
+                sval = _read_string(stream, max_len=262_144)
+                other_str_bytes += len(sval)
+                if len(sval) >= 8:
+                    other_scalar_strings[key] = sval
+            else:
+                other_str_overflow = True
+                _skip_value(stream, vtype, skip_budget=skip_budget)
         else:
-            _skip_value(stream, vtype)
+            _skip_value(stream, vtype, skip_budget=skip_budget)
+
+    if other_str_overflow:
+        structural_anomalies.append(
+            (
+                "PS-GGUF-014",
+                "HIGH",
+                "Custom GGUF string metadata exceeded inspection budget",
+                f"custom_string_bytes>{MAX_OTHER_STRING_BYTES}",
+            )
+        )
 
     if dup_kv_keys:
         structural_anomalies.append(

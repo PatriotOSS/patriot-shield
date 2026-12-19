@@ -172,12 +172,62 @@ def _resolve_call_fqname(func: ast.AST, aliases: dict[str, str]) -> str:
     return ""
 
 
-def scan_python_ast(source: str, location: str) -> list[Finding]:
+def scan_python_ast(source: str, location: str, *, _depth: int = 0) -> list[Finding]:
     """Perform read-only AST security analysis on a Python source file."""
     findings: list[Finding] = []
+    if "\x00" in source:
+        findings.append(
+            Finding(
+                rule_id="PS-AST-000",
+                category="ast_parse_blocked",
+                severity="MEDIUM",
+                confidence="HIGH",
+                title="Python source contains null bytes and could not be parsed for AST analysis",
+                location=location,
+                detail="Embedded NUL (\\x00) bytes prevent `ast.parse` from analyzing this module and can hide payloads from static analyzers.",
+                remediation="Review this Python module manually before ever loading with trust_remote_code=True.",
+                mitre_atlas="AML.T0010",
+                owasp_llm="LLM04:2025 Supply Chain",
+            )
+        )
+        return findings
     try:
         tree = ast.parse(source, filename=location)
-    except SyntaxError:
+    except SyntaxError as exc:
+        if _depth == 0:
+            findings.append(
+                Finding(
+                    rule_id="PS-AST-000",
+                    category="ast_parse_blocked",
+                    severity="MEDIUM",
+                    confidence="HIGH",
+                    title="Python source could not be parsed for AST analysis (SyntaxError)",
+                    location=location,
+                    detail=(
+                        f"`ast.parse` failed with SyntaxError ({exc.msg}); the file may use syntax from a newer "
+                        "Python version or malformed code, so AST security checks did not run."
+                    ),
+                    remediation="Review this Python module manually before ever loading with trust_remote_code=True.",
+                    mitre_atlas="AML.T0010",
+                    owasp_llm="LLM04:2025 Supply Chain",
+                )
+            )
+        return findings
+    except (ValueError, RecursionError) as exc:
+        findings.append(
+            Finding(
+                rule_id="PS-AST-000",
+                category="ast_parse_blocked",
+                severity="MEDIUM",
+                confidence="HIGH",
+                title="Python source could not be parsed for AST analysis",
+                location=location,
+                detail=f"`ast.parse` failed with {type(exc).__name__} ({exc}); extreme nesting or malformed input can hide payloads from static analyzers.",
+                remediation="Review this Python module manually before ever loading with trust_remote_code=True.",
+                mitre_atlas="AML.T0010",
+                owasp_llm="LLM04:2025 Supply Chain",
+            )
+        )
         return findings
 
     aliases: dict[str, str] = {}
@@ -352,6 +402,31 @@ def scan_python_ast(source: str, location: str) -> list[Finding]:
                     f"{fq}({(folded or '<dynamic>')[:100]})",
                     line,
                 )
+            elif arg0 is not None and not fq.endswith("compile") and isinstance(arg0, ast.Constant) and isinstance(arg0.value, (str, bytes)):
+                src_text = arg0.value.decode("utf-8", errors="replace") if isinstance(arg0.value, bytes) else arg0.value
+                if src_text.strip():
+                    if _depth < 1:
+                        nested_findings = scan_python_ast(src_text, location, _depth=_depth + 1)
+                        for nf in nested_findings:
+                            _emit(
+                                nf.rule_id,
+                                nf.category,
+                                nf.severity,
+                                f"{nf.title} (inside `{fq}(...)`)",
+                                nf.detail,
+                                f"{fq}: {nf.evidence}" if nf.evidence else fq,
+                                line,
+                            )
+                    else:
+                        _emit(
+                            "PS-AST-007",
+                            "ast_dynamic_exec",
+                            "HIGH",
+                            f"Nested `{fq}(...)` code execution exceeded static inspection depth",
+                            f"Nested `{fq}` inside another `{fq}` hides the executed code past static AST recursion depth.",
+                            f"{fq}(<nested>)",
+                            line,
+                        )
             elif arg0 is not None and not fq.endswith("compile") and not isinstance(arg0, ast.Constant):
                 src = _resolve_call_fqname(arg0.func, aliases) if isinstance(arg0, ast.Call) else ""
                 from_env = src in ("os.environ.get", "os.getenv") or (
