@@ -169,6 +169,23 @@ DANGEROUS_JINDERS = (
 )
 OBFUSCATED_EXEC_TARGETS = ("os.popen", "subprocess", "popen", "system", "eval", "exec", "importlib")
 _AMBIGUOUS_EXEC_TARGETS = frozenset(("system", "eval", "exec"))
+_IDENT_TOKEN_RE = re.compile(r"(?<![\w.])(\w+)(?![\w(])(?!\s*=(?!=))")
+_RAW_REF_VAR_RE = re.compile(r"(?<![.\w])([A-Za-z_]\w*)(?!\w)")
+_OBFUSCATED_EXEC_SPECS: tuple[tuple[str, re.Pattern[str], tuple[re.Pattern[str], ...] | None], ...] = tuple(
+    (
+        t,
+        re.compile(rf"(?<![a-z_]){re.escape(t)}(?![a-z_])"),
+        (
+            re.compile(rf"\[\s*['\"]{re.escape(t)}['\"]\s*\]"),
+            re.compile(rf"(?:[,(]\s*|(?:attribute|name)\s*=\s*)['\"]{re.escape(t)}['\"]\s*[,)]"),
+            re.compile(rf"(?:\.\s*{re.escape(t)}\b|\b{re.escape(t)}\s*\()"),
+            re.compile(rf"=\s*['\"]{re.escape(t)}['\"]\s*[-+]?%\}}$"),
+        )
+        if t in _AMBIGUOUS_EXEC_TARGETS
+        else None,
+    )
+    for t in OBFUSCATED_EXEC_TARGETS
+)
 
 
 def _unescape_string(raw: str) -> str:
@@ -658,20 +675,31 @@ def _fold_once(
     return out
 
 
-def _tokenize(expr: str, L: _Lits, variables: dict[str, str] | None) -> str:
+def _tokenize(expr: str, L: _Lits, variables: dict[str, str] | None, *, _ident_vars: bool = False) -> str:
     out, last = [], 0
     name_re = None
+    sub_fn = None
     if variables:
-        names = "|".join(re.escape(n) for n in sorted(variables, key=len, reverse=True))
-        # never an attribute (.x), a keyword name (x=) or part of a longer word
-        name_re = re.compile(rf"(?<![\w.])({names})(?![\w(])(?!\s*=(?!=))")
+        if _ident_vars or all(n.isidentifier() for n in variables):
+            name_re = _IDENT_TOKEN_RE
+
+            def sub_fn(v: re.Match[str]) -> str:
+                key = v.group(1)
+                return L.tok(variables[key]) if key in variables else v.group(0)
+        else:
+            names = "|".join(re.escape(n) for n in sorted(variables, key=len, reverse=True))
+            # never an attribute (.x), a keyword name (x=) or part of a longer word
+            name_re = re.compile(rf"(?<![\w.])({names})(?![\w(])(?!\s*=(?!=))")
+
+            def sub_fn(v: re.Match[str]) -> str:
+                return L.tok(variables[v.group(1)])
     for start, end, inner in _iter_string_literals(expr):
         code = expr[last:start]
-        out.append(name_re.sub(lambda v: L.tok(variables[v.group(1)]), code) if name_re else code)
+        out.append(name_re.sub(sub_fn, code) if name_re else code)
         out.append(L.tok(_unescape_string(inner)))
         last = end
     code = expr[last:]
-    out.append(name_re.sub(lambda v: L.tok(variables[v.group(1)]), code) if name_re else code)
+    out.append(name_re.sub(sub_fn, code) if name_re else code)
     return "".join(out)
 
 
@@ -684,12 +712,13 @@ def _fold_with_status(
     extracted_chars: list[int] | None = None,
     extracted_overflow: list[bool] | None = None,
     extracted_seen: set[str] | None = None,
+    _ident_vars: bool = False,
 ) -> tuple[str, _Lits, bool]:
     L = _Lits()
     expr = expr.replace("\x01", " ").replace("\x02", " ")   # reserved for placeholders
     if "'" not in expr and '"' not in expr and not variables and "dict" not in expr:
         return expr, L, False   # nothing to fold: the common case for {{ x }}-style blocks
-    out = _tokenize(expr, L, variables)
+    out = _tokenize(expr, L, variables, _ident_vars=_ident_vars)
     if "\x01" not in out and "dict" not in out:
         return out, L, False
     for _ in range(MAX_FOLD_PASSES):
@@ -1168,6 +1197,7 @@ def _scan_jinja_template_structural(template: str, location: str) -> list[Findin
                         head_split[1], variables, deadline=deadline,
                         extracted_vals=extracted_vals, extracted_chars=extracted_chars,
                         extracted_overflow=extracted_overflow, extracted_seen=extracted_seen,
+                        _ident_vars=True,
                     )
                     toks = head_split[0] + tok_rhs
                 else:
@@ -1175,6 +1205,7 @@ def _scan_jinja_template_structural(template: str, location: str) -> list[Findin
                         expr_text, variables, deadline=deadline,
                         extracted_vals=extracted_vals, extracted_chars=extracted_chars,
                         extracted_overflow=extracted_overflow, extracted_seen=extracted_seen,
+                        _ident_vars=True,
                     )
             except _JinjaTimeout:
                 findings.append(
@@ -1217,6 +1248,7 @@ def _scan_jinja_template_structural(template: str, location: str) -> list[Findin
                         sub_expr, variables, deadline=deadline,
                         extracted_vals=sub_more, extracted_chars=extracted_chars,
                         extracted_overflow=sub_overflow, extracted_seen=extracted_seen,
+                        _ident_vars=True,
                     )
                 except _JinjaTimeout:
                     findings.append(
@@ -1252,6 +1284,7 @@ def _scan_jinja_template_structural(template: str, location: str) -> list[Findin
                     sub_queue.append(sm)
 
             clear_text = raw_block.lower()
+            ref_vars: set[str] | None = None
             for c_raw, c_tokens, c_norm, c_norm_low, c_is_head in check_items:
                 hit_dunder = next((d for d in DANGEROUS_JINDERS if d in c_norm_low), None)
                 if hit_dunder:
@@ -1323,40 +1356,42 @@ def _scan_jinja_template_structural(template: str, location: str) -> list[Findin
                     )
                     return toks, L_local, True
 
-                for target in OBFUSCATED_EXEC_TARGETS:
-                    esc = re.escape(target)
-                    word = re.compile(rf"(?<![a-z_]){esc}(?![a-z_])")
-                    in_referenced_set = any(
-                        target in src and bool(re.search(rf"(?<![.\w]){re.escape(vname)}(?!\w)", raw_block))
-                        for vname, src in var_clear_sources.items()
-                    )
-                    if word.search(c_norm_low) and target not in clear_text and not in_referenced_set:
-                        if target in _AMBIGUOUS_EXEC_TARGETS:
-                            has_ctx = bool(
-                                re.search(rf"\[\s*['\"]{esc}['\"]\s*\]", c_norm_low)
-                                or re.search(rf"(?:[,(]\s*|(?:attribute|name)\s*=\s*)['\"]{esc}['\"]\s*[,)]", c_norm_low)
-                                or re.search(rf"(?:\.\s*{esc}\b|\b{esc}\s*\()", c_norm_low)
-                                or (c_is_head and re.search(rf"=\s*['\"]{esc}['\"]\s*[-+]?%\}}$", c_norm_low))
-                            )
-                            if not has_ctx:
-                                continue
-                        findings.append(
-                            Finding(
-                                rule_id="PS-TPL-012",
-                                category="jinja_ssti_obfuscated_exec",
-                                severity="CRITICAL",
-                                confidence="HIGH",
-                                title=f"Obfuscated Jinja expression reconstructs `{target}`",
-                                location=location,
-                                detail=f"String decoding/concatenation inside Jinja block reconstructed `{target}`.",
-                                evidence=raw_block[:180],
-                                remediation="Quarantine this model template immediately.",
-                                mitre_atlas="AML.T0051",
-                                owasp_llm="LLM04:2025 Supply Chain",
-                                line=line_no,
-                            )
+                for target, word_re, ambig_res in _OBFUSCATED_EXEC_SPECS:
+                    if target not in c_norm_low or target in clear_text:
+                        continue
+                    if not word_re.search(c_norm_low):
+                        continue
+                    if var_clear_sources:
+                        if ref_vars is None:
+                            ref_vars = set(_RAW_REF_VAR_RE.findall(raw_block))
+                        if any(target in var_clear_sources[v] for v in ref_vars if v in var_clear_sources):
+                            continue
+                    if ambig_res is not None:
+                        has_ctx = bool(
+                            ambig_res[0].search(c_norm_low)
+                            or ambig_res[1].search(c_norm_low)
+                            or ambig_res[2].search(c_norm_low)
+                            or (c_is_head and ambig_res[3].search(c_norm_low))
                         )
-                        return toks, L_local, True
+                        if not has_ctx:
+                            continue
+                    findings.append(
+                        Finding(
+                            rule_id="PS-TPL-012",
+                            category="jinja_ssti_obfuscated_exec",
+                            severity="CRITICAL",
+                            confidence="HIGH",
+                            title=f"Obfuscated Jinja expression reconstructs `{target}`",
+                            location=location,
+                            detail=f"String decoding/concatenation inside Jinja block reconstructed `{target}`.",
+                            evidence=raw_block[:180],
+                            remediation="Quarantine this model template immediately.",
+                            mitre_atlas="AML.T0051",
+                            owasp_llm="LLM04:2025 Supply Chain",
+                            line=line_no,
+                        )
+                    )
+                    return toks, L_local, True
 
                 has_shape = False
                 if not shape_reported:

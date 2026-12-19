@@ -539,14 +539,45 @@ class _CappedReader:
             self._base = self._pos
 
     def read(self, n: int = -1) -> bytes:
-        rem = self.limit - self._pos + 1
+        pos = self._pos
+        rem = self.limit - pos + 1
         if rem <= 0:
             raise _ScanLimit()
-        want = rem if (n is None or n < 0) else min(n, rem)
-        self._fill_to(self._pos + want)
-        off = self._pos - self._base
-        data = bytes(self._buf[off : off + want])
-        self._pos += len(data)
+        want = rem if (n is None or n < 0) else (n if n < rem else rem)
+        if want == 0:
+            return b""
+        buf = self._buf
+        if pos == self._base + len(buf):
+            if self._eof:
+                return b""
+            data = self.stream.read(want)
+            if not data:
+                self._eof = True
+                return b""
+            got = len(data)
+            if got < want:
+                parts = [data]
+                while got < want:
+                    chunk = self.stream.read(want - got)
+                    if not chunk:
+                        self._eof = True
+                        break
+                    parts.append(chunk)
+                    got += len(chunk)
+                if len(parts) > 1:
+                    data = b"".join(parts)
+            pos += got
+            self._pos = pos
+            if buf:
+                buf.clear()
+            self._base = pos
+            if pos > self.limit:
+                raise _ScanLimit()
+            return data
+        self._fill_to(pos + want)
+        off = pos - self._base
+        data = bytes(buf[off : off + want])
+        self._pos = pos + len(data)
         self._maybe_trim()
         if self._pos > self.limit:
             raise _ScanLimit()

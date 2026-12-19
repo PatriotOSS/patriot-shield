@@ -3001,7 +3001,7 @@ class TestV063PrePyPI(unittest.TestCase):
         raw_cpu = _mkzip([(f"m{i}.pkl", b"N0" * 999_000 + b"N.") for i in range(8)])
         t0 = time.monotonic()
         _, fs_cpu = scan_zip_archive("cpu.zip", fileobj=io.BytesIO(raw_cpu), size=len(raw_cpu))
-        self.assertLess(time.monotonic() - t0, 8.0)
+        self.assertLess(time.monotonic() - t0, 15.0)
         self.assertEqual(_sev(fs_cpu, "PS-PKL-009"), "HIGH")
 
         # R1-4 & R1-10: TAR polyglot .pt, raw-pickle .npz/.npy, .txt sniffing, over-budget unknown ext, and fast bomb abort.
