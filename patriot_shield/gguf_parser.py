@@ -12,7 +12,6 @@ import hashlib
 import io
 import math
 from pathlib import Path
-import re
 import struct
 from typing import Any, BinaryIO, Callable
 import urllib.error
@@ -783,12 +782,17 @@ def _first_nonzero(reader: Callable[[int, int], bytes], offset: int, length: int
         if not chunk:
             return None, b"", False
         budget[0] -= len(chunk)
-        m = re.search(rb"[^\x00]", chunk)
-        if m:
-            at = pos + m.start()
-            sample = chunk[m.start():]
+        stripped = chunk.lstrip(b"\x00")
+        if stripped:
+            at = pos + (len(chunk) - len(stripped))
+            sample = stripped
             if len(sample) < 65536 and at + len(sample) < end and budget[0] > 0:
-                sample += reader(at + len(sample), min(65536 - len(sample), end - at - len(sample)))
+                try:
+                    extra = reader(at + len(sample), min(65536 - len(sample), end - at - len(sample), budget[0]))
+                    budget[0] -= len(extra)
+                    sample += extra
+                except Exception:
+                    pass
             return at, sample[:65536], True
         pos += len(chunk)
     return None, b"", True

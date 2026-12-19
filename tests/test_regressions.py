@@ -1089,7 +1089,7 @@ class TestV062Hardening(unittest.TestCase):
     def test_dos_caps_gguf_nested_array_pickle_ops_and_jinja_blocks(self) -> None:
         from unittest import mock
         import time
-        from patriot_shield import artifact_parsers, gguf_parser, jinja_analyzer
+        from patriot_shield import gguf_parser, jinja_analyzer, pickle_vm
 
         # 1. GGUF nested array element cap with a COMPLETE valid blob (asserts exact cap error, not EOF)
         inner_arr = struct.pack("<IQ", 8, 2) + (struct.pack("<Q", 1) + b"a") * 2
@@ -1103,13 +1103,13 @@ class TestV062Hardening(unittest.TestCase):
 
         # 2. Pickle VM opcode cap fails closed at HIGH, and stack cap keeps tracing payloads after filler
         op_flood = b"\x80\x04" + b"N0" * 3000 + b"."
-        with mock.patch.object(artifact_parsers, "MAX_PICKLE_OPS", 1000):
+        with mock.patch.object(pickle_vm, "MAX_PICKLE_OPS", 1000):
             _, pfindings = scan_pickle_bytes(op_flood, "flood.pkl")
         self.assertIn("PS-PKL-009", _ids(pfindings))
         self.assertEqual(_sev(pfindings, "PS-PKL-009"), "HIGH")
 
         stack_evasion = b"\x80\x04" + b"N" * 1000 + b"cos\nsystem\n."
-        with mock.patch.object(artifact_parsers, "MAX_PICKLE_STACK", 300):
+        with mock.patch.object(pickle_vm, "MAX_PICKLE_STACK", 300):
             _, sfindings = scan_pickle_bytes(stack_evasion, "stack_evasion.pkl")
         self.assertIn("PS-PKL-001", _ids(sfindings))
         self.assertIn("PS-PKL-009", _ids(sfindings))
@@ -1189,6 +1189,244 @@ class TestV062Hardening(unittest.TestCase):
             meta = fetch_hf_repo_metadata("org/repo")
         self.assertEqual(len(meta.files), 1)
         self.assertTrue(any("/tree" in w for w in meta.warnings))
+
+
+class TestV063PrePyPI(unittest.TestCase):
+    def test_modular_artifact_parsers_facade_compatibility(self) -> None:
+        from patriot_shield import archive_parsers, artifact_parsers, config_parsers, pickle_vm, safetensors_parser
+
+        self.assertIs(artifact_parsers.scan_pickle_bytes, pickle_vm.scan_pickle_bytes)
+        self.assertIs(artifact_parsers.scan_safetensors_file, safetensors_parser.scan_safetensors_file)
+        self.assertIs(artifact_parsers.scan_zip_archive, archive_parsers.scan_zip_archive)
+        self.assertIs(artifact_parsers.scan_keras_file, archive_parsers.scan_keras_file)
+        self.assertIs(artifact_parsers.scan_onnx_file, archive_parsers.scan_onnx_file)
+        self.assertIs(artifact_parsers.scan_hf_config_json, config_parsers.scan_hf_config_json)
+
+    def test_hdf5_general_unicode_escape_lambda_detected(self) -> None:
+        from patriot_shield.archive_parsers import scan_keras_file
+
+        with tempfile.TemporaryDirectory() as td:
+            cases = [
+                '{"class_name": "\\u004cambda"}',
+                '{"class_name": "\\u004c\\u0061mbda"}',
+                '{"\\u0063lass_name": "Lambda"}',
+                '{"\\u0063lass_name": "\\u004cambda"}',
+            ]
+            for idx, payload in enumerate(cases):
+                h5 = Path(td) / f"esc_{idx}.h5"
+                h5.write_bytes(b"\x89HDF\r\n\x1a\n" + payload.encode("ascii"))
+                _, findings = scan_keras_file(h5)
+                self.assertIn("PS-KRS-001", _ids(findings), payload)
+
+    def test_onnx_10byte_length_reversed_order_abs_paths_and_prefix_warnings(self) -> None:
+        from patriot_shield.archive_parsers import MAX_H5_PREFIX_BYTES, MAX_ONNX_PREFIX_BYTES, scan_keras_file, scan_onnx_file
+
+        # 10-byte paths have length byte 0x0A ('\n') in protobuf
+        evil_cases = [
+            b"\x0a\x08location\x12\x0a../../.env",                     # 10-byte traversal (0x0A len)
+            b"\x0a\x08location\x12\x0a/etc/hosts",                     # 10-byte /etc/hosts (0x0A len)
+            b"\x12\x0a../../.env\x0a\x08location",                     # reversed protobuf field order
+            b"\x0a\x08location\x12\x12/proc/self/environ",             # /proc absolute path
+            b"\x0a\x08location\x12\x13C:\\Users\\bob\\key.txt",        # Windows drive path
+            b"\x0a\x08location\x12\x0f\\\\evil\\share\\x",             # UNC path
+            b"\x0a\x08location\x12\x0d~/.ssh/id_rsa",                  # home tilde path
+        ]
+        for idx, blob in enumerate(evil_cases):
+            _, findings = scan_onnx_file(Path(f"e{idx}.onnx"), fileobj=io.BytesIO(blob), size=len(blob), name=f"e{idx}.onnx")
+            self.assertIn("PS-ONNX-001", _ids(findings), f"missed case {idx}: {blob!r}")
+
+        benign = b"\x0a\x08location\x12\x0fmodel.onnx.data"
+        _, bfindings = scan_onnx_file(Path("ok.onnx"), fileobj=io.BytesIO(benign), size=len(benign), name="ok.onnx")
+        self.assertEqual(bfindings, [])
+
+        # Large .onnx (>8 MiB) and .h5 (>4 MiB) must emit honest prefix-only findings (PS-ONNX-002 / PS-KRS-003)
+        _, big_onnx = scan_onnx_file(
+            Path("big.onnx"), fileobj=io.BytesIO(benign), size=MAX_ONNX_PREFIX_BYTES + 1024, name="big.onnx"
+        )
+        self.assertIn("PS-ONNX-002", _ids(big_onnx))
+
+        _, big_h5 = scan_keras_file(
+            Path("big.h5"), fileobj=io.BytesIO(b"\x89HDF\r\n\x1a\n" + b"\x00" * 64), size=MAX_H5_PREFIX_BYTES + 1024, name="big.h5"
+        )
+        self.assertIn("PS-KRS-003", _ids(big_h5))
+
+    def test_remote_h5_and_onnx_prefix_scanned_over_http_range(self) -> None:
+        from unittest import mock
+        from patriot_shield.engine import scan_hf_target
+        from patriot_shield.hf_remote import HFRepoFile, HFRepoMetadata
+
+        h5_blob = b"\x89HDF\r\n\x1a\n" + b'{"\\u0063lass_name": "\\u004cambda"}' + b"\x00" * 4096
+        onnx_blob = b"\x12\x0a../../.env\x0a\x08location" + b"\x00" * 4096
+        blobs = {"tf_model.h5": h5_blob, "model.onnx": onnx_blob}
+
+        class _RangeHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                data = blobs.get(self.path.lstrip("/"))
+                if data is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                rng = self.headers.get("Range", "")
+                if rng.startswith("bytes="):
+                    s_str, e_str = rng[6:].split("-", 1)
+                    s, e = int(s_str), min(int(e_str), len(data) - 1)
+                    chunk = data[s : e + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {s}-{e}/{len(data)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+        srv = HTTPServer(("127.0.0.1", 0), _RangeHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            fake_repo = HFRepoMetadata(
+                repo_id="org/h5-onnx-repo",
+                revision="e" * 40,
+                private=False,
+                gated=False,
+                base_models=[],
+                files=[
+                    HFRepoFile(path="tf_model.h5", size=len(h5_blob)),
+                    HFRepoFile(path="model.onnx", size=len(onnx_blob)),
+                ],
+            )
+            with mock.patch("patriot_shield.engine.fetch_hf_repo_metadata", return_value=fake_repo), \
+                 mock.patch("patriot_shield.engine.hf_resolve_url", side_effect=lambda r, rev, p: f"http://127.0.0.1:{port}/{p}"):
+                rep = scan_hf_target("hf://org/h5-onnx-repo", auto_base_diff=False)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        self.assertIn("PS-KRS-001", _ids(rep.findings))
+        self.assertIn("PS-ONNX-001", _ids(rep.findings))
+        self.assertIn("keras_hdf5_prefix", rep.coverage)
+        self.assertIn("onnx_external_data_prefix", rep.coverage)
+
+    def test_first_nonzero_lstrip_and_extension_error_resilience(self) -> None:
+        from patriot_shield.gguf_parser import _first_nonzero
+
+        data = b"\x00" * 100 + b"PAYLOAD" + b"\x00" * 50
+        at, sample, ok = _first_nonzero(lambda o, n: data[o : o + n], 0, len(data), [1024])
+        self.assertTrue(ok)
+        self.assertEqual(at, 100)
+        self.assertTrue(sample.startswith(b"PAYLOAD"))
+
+        # Follow-up read failure after finding non-zero byte must NOT lose the confirmed hit
+        calls = {"n": 0}
+
+        def _flaky_reader(o: int, n: int) -> bytes:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return b"\x00" * 10 + b"MZ"
+            raise OSError("network dropped during sample extension")
+
+        at_f, sample_f, ok_f = _first_nonzero(_flaky_reader, 0, 1024, [1024])
+        self.assertTrue(ok_f)
+        self.assertEqual(at_f, 10)
+        self.assertEqual(sample_f, b"MZ")
+
+        zeros = b"\x00" * 200
+        at0, sample0, ok0 = _first_nonzero(lambda o, n: zeros[o : o + n], 0, len(zeros), [1024])
+        self.assertTrue(ok0)
+        self.assertIsNone(at0)
+        self.assertEqual(sample0, b"")
+
+        at_b, _, ok_b = _first_nonzero(lambda o, n: zeros[o : o + n], 0, len(zeros), [50])
+        self.assertFalse(ok_b)
+        self.assertIsNone(at_b)
+
+    def test_net_retry_wait_cap_https_downgrade_and_short_range_read(self) -> None:
+        import urllib.error
+        import urllib.request
+
+        # 1. Retry wait cap stops early (<=3 total calls instead of 6 with retries=5)
+        calls = {"n": 0}
+
+        class _Always429(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                calls["n"] += 1
+                self.send_response(429)
+                self.send_header("Retry-After", "0.05")
+                self.end_headers()
+
+        srv = HTTPServer(("127.0.0.1", 0), _Always429)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/busy")
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                net.urlopen(req, timeout=5, retries=5, max_total_retry_wait=0.06)
+            self.assertEqual(cm.exception.code, 429)
+            self.assertLessEqual(calls["n"], 3)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 2. Same-host HTTPS -> HTTP redirect strips Authorization & Cookie
+        handler = net._SameHostAuthRedirect()
+        orig = urllib.request.Request(
+            "https://example.test/a",
+            headers={"Authorization": "Bearer secret", "Cookie": "s=1"},
+        )
+        redir = handler.redirect_request(orig, None, 302, "Found", {}, "http://example.test/b")
+        self.assertIsNotNone(redir)
+        all_hdrs = {k.lower() for k in list(redir.headers) + list(redir.unredirected_hdrs)}
+        self.assertNotIn("authorization", all_hdrs)
+        self.assertNotIn("cookie", all_hdrs)
+
+        # 3. RemoteRangeFile rejects truncated short Range reads
+        class _ShortRange(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                self.send_response(206)
+                self.send_header("Content-Range", "bytes 0-1023/1024")
+                self.send_header("Content-Length", "10")
+                self.end_headers()
+                self.wfile.write(b"short_body")
+
+        srv2 = HTTPServer(("127.0.0.1", 0), _ShortRange)
+        port2 = srv2.server_address[1]
+        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        t2.start()
+        try:
+            rf = RemoteRangeFile(f"http://127.0.0.1:{port2}/f", size=1024, headers={})
+            with self.assertRaises(OSError) as cm2:
+                rf.read(16)
+            self.assertIn("short HTTP Range read", str(cm2.exception))
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+
+    def test_all_rule_ids_documented_in_rules_md(self) -> None:
+        import re
+
+        repo_root = Path(__file__).resolve().parent.parent
+        rules_md = (repo_root / "docs" / "RULES.md").read_text(encoding="utf-8")
+        code_ids: set[str] = set()
+        for py in (repo_root / "patriot_shield").glob("*.py"):
+            code_ids.update(re.findall(r"""['"]((?:PS|BEH|EXT)-[A-Z]+-\d{3})['"]""", py.read_text(encoding="utf-8")))
+        doc_ids = set(re.findall(r"`((?:PS|BEH|EXT)-[A-Z]+-\d{3})`", rules_md))
+        missing = sorted(code_ids - doc_ids)
+        extra = sorted(doc_ids - code_ids)
+        self.assertEqual(missing, [], f"Undocumented rule IDs in docs/RULES.md: {missing}")
+        self.assertEqual(extra, [], f"Documented rule IDs not emitted in code: {extra}")
 
 
 if __name__ == "__main__":

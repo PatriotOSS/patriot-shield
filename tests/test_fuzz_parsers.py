@@ -164,6 +164,32 @@ class TestDeterministicParserFuzz(unittest.TestCase):
             scan_python_ast(py_txt, "fuzz.py")
             self.assertLess(time.monotonic() - t0, 3.0, f"Jinja/AST fuzz iteration {i} too slow")
 
+    def test_malformed_inputs_fail_closed_with_expected_findings(self) -> None:
+        """Verify malformed inputs do not silently return clean [] across binary parsers."""
+        with tempfile.TemporaryDirectory() as td:
+            bad_gguf = Path(td) / "corrupt.gguf"
+            bad_gguf.write_bytes(b"GGUF\x03\x00\x00\x00\xff\xff")
+            _, gfindings = scan_local_gguf(bad_gguf)
+            self.assertIn("PS-GGUF-000", {f.rule_id for f in gfindings})
+
+            _, st_findings = scan_safetensors_file(
+                Path("corrupt.safetensors"), fileobj=io.BytesIO(b"\x99\x00\x00\x00\x00\x00\x00\x00{bad"), size=12, name="corrupt.safetensors"
+            )
+            self.assertTrue({f.rule_id for f in st_findings} & {"PS-ST-000", "PS-ST-001"})
+
+            bad_zip = Path(td) / "corrupt.zip"
+            bad_zip.write_bytes(b"PK\x03\x04corrupt_zip_payload")
+            _, zfindings = scan_zip_archive(bad_zip)
+            self.assertIn("PS-ZIP-000", {f.rule_id for f in zfindings})
+
+            bad_tar = Path(td) / "corrupt.tar.gz"
+            bad_tar.write_bytes(b"\x1f\x8b\x08\x00corrupt_tar_payload")
+            _, tfindings = scan_tar_archive(bad_tar)
+            self.assertIn("PS-TAR-000", {f.rule_id for f in tfindings})
+
+            _, pfindings = scan_pickle_bytes(b"\x80\x04\xff\xff\xff", "corrupt.pkl", total_size=5)
+            self.assertIn("PS-PKL-000", {f.rule_id for f in pfindings})
+
 
 if __name__ == "__main__":
     unittest.main()

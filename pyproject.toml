@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "patriot-shield"
-version = "0.6.2"
+version = "0.6.3"
 description = "Local-first, zero-download pre-flight security scanner for GGUF, SafeTensors, Pickle, Modelfiles, and Hugging Face model packages."
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [
     { name = "PatriotOSS Contributors" }
@@ -17,7 +18,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Information Technology",
-    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -25,6 +25,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Security",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
 ]
 dependencies = []
 
@@ -34,9 +35,17 @@ patriot-shield = "patriot_shield.cli:main"
 [project.urls]
 Homepage = "https://github.com/PatriotOSS/patriot-shield"
 Repository = "https://github.com/PatriotOSS/patriot-shield"
+Documentation = "https://github.com/PatriotOSS/patriot-shield/blob/main/docs/RULES.md"
+Changelog = "https://github.com/PatriotOSS/patriot-shield/blob/main/CHANGELOG.md"
+Issues = "https://github.com/PatriotOSS/patriot-shield/issues"
+Security = "https://github.com/PatriotOSS/patriot-shield/blob/main/SECURITY.md"
 
 [tool.setuptools.packages.find]
 include = ["patriot_shield*"]
+exclude = ["tests*", "scripts*", "docs*"]
+
+[tool.setuptools.package-data]
+patriot_shield = ["py.typed"]
 
 [tool.ruff]
 line-length = 110

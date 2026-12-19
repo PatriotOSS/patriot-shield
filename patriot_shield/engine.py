@@ -820,6 +820,40 @@ def scan_hf_target(
                 except Exception as exc:
                     report.errors.append(f"Could not inspect archive `{rf.path}` over HTTP Range: {exc}")
                 total_remote_bytes += rfile.bytes_fetched
+            elif ext in (".h5", ".hdf5") and rf.size:
+                report.artifacts_scanned.append({"path": rf.path, "format": ext.lstrip("."), "size_bytes": rf.size})
+                rfile = RemoteRangeFile(
+                    hf_resolve_url(repo.repo_id, repo.revision, rf.path),
+                    rf.size,
+                    headers=headers,
+                    max_bytes=6 * 1024 * 1024,
+                )
+                try:
+                    _, kfindings = scan_keras_file(Path(rf.path), fileobj=rfile, size=rf.size, name=rf.path)
+                    report.findings.extend(kfindings)
+                    report.coverage["keras_hdf5_prefix"] = "executed (leading 4 MiB over HTTP Range)"
+                    if rf.size > 4 * 1024 * 1024:
+                        not_remote.append(f"{rf.path} (prefix only)")
+                except Exception as exc:
+                    report.errors.append(f"Could not inspect HDF5 file `{rf.path}` over HTTP Range: {exc}")
+                total_remote_bytes += rfile.bytes_fetched
+            elif ext == ".onnx" and rf.size:
+                report.artifacts_scanned.append({"path": rf.path, "format": "onnx", "size_bytes": rf.size})
+                rfile = RemoteRangeFile(
+                    hf_resolve_url(repo.repo_id, repo.revision, rf.path),
+                    rf.size,
+                    headers=headers,
+                    max_bytes=10 * 1024 * 1024,
+                )
+                try:
+                    _, ofindings = scan_onnx_file(Path(rf.path), fileobj=rfile, size=rf.size, name=rf.path)
+                    report.findings.extend(ofindings)
+                    report.coverage["onnx_external_data_prefix"] = "executed (leading 8 MiB over HTTP Range)"
+                    if rf.size > 8 * 1024 * 1024:
+                        not_remote.append(f"{rf.path} (prefix only)")
+                except Exception as exc:
+                    report.errors.append(f"Could not inspect ONNX file `{rf.path}` over HTTP Range: {exc}")
+                total_remote_bytes += rfile.bytes_fetched
             elif ext in (".h5", ".hdf5", ".onnx"):
                 report.artifacts_scanned.append({"path": rf.path, "format": ext.lstrip("."), "size_bytes": rf.size})
                 not_remote.append(rf.path)
@@ -973,7 +1007,7 @@ def scan_hf_target(
     if not_remote:
         report.limitations.insert(
             0,
-            f"Some files (.h5/.onnx/compressed archives) are not inspected remotely ({', '.join(not_remote[:3])}); "
+            f"Some files were not fully inspected remotely (prefix-only or unpacking required: {', '.join(not_remote[:3])}); "
             "download and scan locally.",
         )
     if unsniffed:

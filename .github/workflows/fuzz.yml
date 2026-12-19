@@ -1,0 +1,37 @@
+name: Fuzz Parsers
+
+on:
+  schedule:
+    # Weekly Sunday 04:00 UTC
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Mutations per target parser"
+        required: false
+        default: "2000"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Isolated Parser Fuzz (Ubuntu / Python 3.13)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install package (zero core deps)
+        run: python -m pip install --no-deps -e .
+
+      - name: Run subprocess-isolated fuzz campaign (hard timeout + Linux RLIMIT_AS)
+        env:
+          ITERS: ${{ github.event.inputs.iterations || '2000' }}
+        run: python scripts/fuzz_isolated.py --iterations "$ITERS" --timeout 180 --mem-mb 512

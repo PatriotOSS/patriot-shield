@@ -251,6 +251,8 @@ class RemoteRangeFile(io.RawIOBase):
                 if not cr.startswith(f"{start}-"):
                     raise OSError(f"server answered a different byte range ({cr!r}) than requested")
             data = resp.read(end - start)
+            if len(data) != end - start:
+                raise OSError(f"short HTTP Range read: expected {end - start} bytes, got {len(data)}")
         self.bytes_fetched += len(data)
         return data
 

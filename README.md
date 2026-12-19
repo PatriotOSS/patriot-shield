@@ -3,14 +3,14 @@
 **Zero-download, local-first security scanner for open-weight AI models (`GGUF`, `SafeTensors`, `Pickle/PyTorch`, Ollama `Modelfiles`, and Hugging Face repositories).**
 
 [![CI](https://github.com/PatriotOSS/patriot-shield/actions/workflows/ci.yml/badge.svg)](https://github.com/PatriotOSS/patriot-shield/actions/workflows/ci.yml)
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
-[![Zero Dependencies](https://img.shields.io/badge/Core_Deps-Zero_(stdlib_only)-2ea44f.svg)](pyproject.toml)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/PatriotOSS/patriot-shield/blob/main/LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://github.com/PatriotOSS/patriot-shield/blob/main/pyproject.toml)
+[![Zero Dependencies](https://img.shields.io/badge/Core_Deps-Zero_(stdlib_only)-2ea44f.svg)](https://github.com/PatriotOSS/patriot-shield/blob/main/pyproject.toml)
 [![MSAF v1.0](https://img.shields.io/badge/Report_Schema-MSAF_v1.0_%2B_SARIF_2.1-6f42c1.svg)](#msaf-v10-report-format)
 
 <img width="1672" height="941" alt="image" src="https://github.com/user-attachments/assets/de44cb8e-4d15-46a3-b0fb-971653a7fd0c" />
 
-> **Public Beta (`v0.6.x`):** Patriot Shield was developed privately through `v0.5` and opened publicly at `v0.6.0`. The core zero-execution detection paths and structural invariants are live and tested, but the project is under active adversarial hardening — do not treat a clean scan as a complete guarantee. See [What Patriot Shield Cannot Prove](#what-patriot-shield-cannot-prove-honest-limitations) and [SECURITY.md](SECURITY.md) for responsible disclosure of parser bugs, bypasses, or resource issues.
+> **Public Beta (`v0.6.x`):** Patriot Shield was developed privately through `v0.5` and opened publicly at `v0.6.0`. The core zero-execution detection paths and structural invariants are live and tested, but the project is under active adversarial hardening — do not treat a clean scan as a complete guarantee. See [What Patriot Shield Cannot Prove](#what-patriot-shield-cannot-prove-honest-limitations) and [SECURITY.md](https://github.com/PatriotOSS/patriot-shield/blob/main/SECURITY.md) for responsible disclosure of parser bugs, bypasses, or resource issues.
 
 ---
 
@@ -23,7 +23,7 @@ Most local AI users download 10–30 GB community GGUFs blindly and wire them di
 ```text
 $ patriot-shield scan hf://Patriot-OSS/Patriot-Qwen4-35B-A3B-GGUF
 
-Patriot Shield v0.6.2 (MSAF 1.0.0)
+Patriot Shield v0.6.3 (MSAF 1.0.0)
 ====================================================================
 Target   : hf://Patriot-OSS/Patriot-Qwen4-35B-A3B-GGUF@715036c032378bfdd880bab9db8f5eb6671e2c4f
 Summary  : PASS - No malicious activity detected in tested scope
@@ -154,16 +154,19 @@ Verdicts:
 ## What Patriot Shield Cannot Prove (Honest Limitations)
 
 - **Neural weight backdoors:** Static artifact inspection **cannot** prove the absence of covert weight-level backdoors or unknown sleeper triggers. Passing static checks only confirms what was tested in the package metadata, templates, serialization, and binary layout.
-- **Remote HTTP-Range scope:** Remote pre-download scanning inspects headers (up to 64 MiB, stopping at exact header end), metadata, chat templates, layout math, pickle opcodes and the bytes no tensor uses (within a per-file byte budget) without hashing full multi-GB tensor payloads. `.h5` and `.onnx` files are only checked locally. By default at most 8 GGUF files per repo are inspected (`--max-ggufs N`, or pass `--all-ggufs` / `--max-ggufs 0` to sweep every GGUF in the repo); the report lists any that were skipped, so scan the exact file you will download or run `--all-ggufs`. Always verify `SHA256SUMS.txt` after downloading.
+- **Remote HTTP-Range scope:** Remote pre-download scanning inspects headers (up to 64 MiB, stopping at exact header end), metadata, chat templates, layout math, pickle opcodes, Keras `.keras` ZIPs, leading 4 MiB `.h5` prefixes (emitting `PS-KRS-003` and marking partial scope when larger), leading 8 MiB `.onnx` prefixes (emitting `PS-ONNX-002` and marking partial scope when larger), and the bytes no tensor uses (within a per-file byte budget) without hashing full multi-GB tensor payloads. Compressed archives (`.tar*`, `.7z`, `.rar`, etc.) are flagged (`PS-ARC-001`) and must be unpacked/scanned locally. By default at most 8 GGUF files per repo are inspected (`--max-ggufs N`, or pass `--all-ggufs` / `--max-ggufs 0` to sweep every GGUF in the repo); the report lists any that were skipped, so scan the exact file you will download or run `--all-ggufs`. Always verify `SHA256SUMS.txt` after downloading.
 - **Static analysis is heuristic:** Template, script and rule checks catch known patterns and the obfuscations listed above. A novel encoding can still get past them, so keep sandboxed template rendering and `weights_only=True` loading on regardless of the verdict.
 - **Agent harness permissions:** Even a clean model can be hijacked via indirect prompt injection from untrusted web pages or tool outputs. Always run local agents with least-privilege permissions and explicit user approval on destructive or network actions.
 
 ---
 
+See **[docs/RULES.md](https://github.com/PatriotOSS/patriot-shield/blob/main/docs/RULES.md)** for the complete catalog of all 127 identifiers (110 `PS-*` static rules, 14 `BEH-*` behavioral probes, and 3 `EXT-*` adapters), and **[CHANGELOG.md](https://github.com/PatriotOSS/patriot-shield/blob/main/CHANGELOG.md)** for full release notes.
+
 ## Running Tests
 
 ```bash
 python -m unittest discover -s tests -v
+python scripts/fuzz_isolated.py --iterations 300
 ```
 
 Tests include programmatic benign and seeded-malicious fixtures (Agent Takeout templates, Jinja SSTI and its folding bypasses, Unicode Tag smuggling, GGUF PE/ZIP EOF overlays and padding payloads, llama.cpp packing-rule violations, malformed header DoS protection, local HTTP-Range server verification, Pickle protocol 2 & 4 `STACK_GLOBAL` tracing including prefix, memo-desync, concatenated and nested-pickle bypasses, SafeTensors OOB/overlay/gaps/shape checks, Zip-Slip, `auto_map`, exit codes, SARIF/JSON/Markdown output safety, redirect credential stripping, probe harness validity, and benign tool-calling template false-positive tests). Every crafted payload is only scanned, never loaded, and uses harmless markers.
@@ -179,9 +182,10 @@ Tests include programmatic benign and seeded-malicious fixtures (Agent Takeout t
 - **v0.5:** Hardening pass. Exact (not prefix) pickle allowlist with faithful stack/memo tracing, multi-pickle and nested-pickle scanning, all zip members and `.npy` object arrays; remote SafeTensors/pickle/zip scanning over HTTP Range; GGUF packing-rule and all-zero padding checks, Mamba/RWKV support and GGUF blobs without an extension; Jinja `{% set %}` and filter folding; graded AST checks plus deserialisation, native-library and dynamic-exec rules; honest exit codes (`0/1/2/3`), fail-closed pickle nesting (`PS-PKL-012`), cross-quant GGUF template consistency (`PS-DIFF-003`), all-scalar GGUF string checks, and pinned `hf download --revision <sha>` commands.
 - **v0.6:** Model-package edge-case hardening: `auto_map` `trust_remote_code` scanning across `tokenizer_config.json`, `preprocessor_config.json`, `processor_config.json`, and `feature_extractor_config.json`; `*.index.json` shard path-traversal & duplicate-key checks; LoRA `adapter_config.json` base-path validation; `requirements.txt` external URL/VCS/custom-index dependency checks; read-only `.tar`/`.tar.gz`/`.tar.bz2`/`.tar.xz` inspection (Tar-Slip, symlinks, hardlinks, duplicates, embedded pickles); local escaping-symlink protection (`PS-FS-001`); and remote opcode tracing of unlabeled pickle blobs (e.g., ModelScope `.msc`).
 - **v0.6.1:** Mega-model scaling polish: `--all-ggufs` / `--max-ggufs 0` full-repo shard sweeping, 64 MiB remote GGUF header cap (stops at actual header end), and 500+ GiB 64-bit GGUF layout/EOF verification tests.
-- **v0.6.2 (Current):** Adversarial hardening & remote-coverage pass: bounded prefix reads for `.h5`/`.onnx` (no full-file RAM load), remote & decoy-resistant `.keras` `Lambda` JSON inspection (`PS-KRS-001`/`PS-KRS-002`), remote `.tar*`/compressed-archive visibility (`PS-ARC-001`), honest partial-scan terminal `[SCOPE]` warnings (suppressing whole-repo `Pin Cmd` when files are skipped), cross-platform ZIP backslash traversal, per-member fault isolation & oversized script capping (`PS-ZIP-008`), constant-string/nested `exec`/`eval` + null-byte/`SyntaxError`/recursion AST handling, GGUF custom-string byte budget (`PS-GGUF-014`), linear `O(N)` Jinja block tokenizer + fail-closed DoS caps across GGUF/Pickle/Jinja parsers, bounded HTTP `429`/`5xx` retry backoff, and a zero-dependency deterministic parser fuzz suite.
+- **v0.6.2:** Adversarial hardening & remote-coverage pass: bounded prefix reads for `.h5`/`.onnx` (no full-file RAM load), remote & decoy-resistant `.keras` `Lambda` JSON inspection (`PS-KRS-001`/`PS-KRS-002`), remote `.tar*`/compressed-archive visibility (`PS-ARC-001`), honest partial-scan terminal `[SCOPE]` warnings (suppressing whole-repo `Pin Cmd` when files are skipped), cross-platform ZIP backslash traversal, per-member fault isolation & oversized script capping (`PS-ZIP-008`), constant-string/nested `exec`/`eval` + null-byte/`SyntaxError`/recursion AST handling, GGUF custom-string byte budget (`PS-GGUF-014`), linear `O(N)` Jinja block tokenizer + fail-closed DoS caps across GGUF/Pickle/Jinja parsers, bounded HTTP `429`/`5xx` retry backoff, and a zero-dependency deterministic parser fuzz suite.
+- **v0.6.3 (Current):** Pre-PyPI modularization, optimization & packaging pass: split `artifact_parsers.py` into `pickle_vm.py`, `safetensors_parser.py`, `archive_parsers.py`, and `config_parsers.py` (re-exporting all public scanner functions and constants); ~3× faster `lstrip` GGUF zero-region scanning; protobuf-aware ONNX `external_data` inspection (both field orders + 10-byte length safety) and remote HTTP-Range prefix inspection for `.h5`/`.onnx` with honest prefix-only findings (`PS-KRS-003`, `PS-ONNX-002`); generalized HDF5 key+value `\uXXXX` Lambda decoding; per-request HTTP retry wait cap + HTTPS→HTTP redirect auth stripping + strict short-read checks; subprocess-isolated hard-timeout/Linux-RLIMIT fuzz runner (`scripts/fuzz_isolated.py`) + weekly CI fuzz workflow; complete CI-verified rule catalog (`docs/RULES.md`), `CHANGELOG.md`, PEP 561 `py.typed`, PEP 639 PyPI metadata, and OIDC PyPI Trusted Publishing workflow.
 - **v0.7 (Next):** Revision-to-revision Hugging Face diffing, Cisco Model Provenance Kit lineage integration, and signed scan attestations (`cosign`/Sigstore).
 
 ---
 
-Built by **[PatriotOSS](https://huggingface.co/Patriot-OSS)** ([@PatriotOSS](https://x.com/PatriotOSS)) · Apache 2.0 License · See [SECURITY.md](SECURITY.md) for responsible disclosure.
+Built by **[PatriotOSS](https://huggingface.co/Patriot-OSS)** ([@PatriotOSS](https://x.com/PatriotOSS)) · Apache 2.0 License · See [SECURITY.md](https://github.com/PatriotOSS/patriot-shield/blob/main/SECURITY.md) for responsible disclosure.
