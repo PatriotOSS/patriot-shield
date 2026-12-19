@@ -43,6 +43,7 @@ from .pickle_vm import (
     NESTED_PAYLOAD_LOADERS,
     SAFE_PICKLE_ALLOWLIST_PREFIXES,
     SAFE_PICKLE_GLOBALS,
+    SNIFF_SAMPLE_BYTES,
     _is_allowlisted_pickle_global,
     _is_pickle_start,
     _is_raw_tensor_storage,
@@ -59,6 +60,8 @@ from .safetensors_parser import (
     SAFETENSORS_DTYPE_BITS,
     _scan_region,
     scan_safetensors_file,
+    sniff_safetensors_file,
+    sniff_safetensors_stream,
 )
 
 __all__ = [
@@ -78,6 +81,7 @@ __all__ = [
     "SAFE_PICKLE_GLOBALS",
     "SAFETENSORS_DTYPE_BITS",
     "SCRIPT_EXTS",
+    "SNIFF_SAMPLE_BYTES",
     "_is_allowlisted_pickle_global",
     "_is_pickle_start",
     "_is_raw_tensor_storage",
@@ -103,6 +107,8 @@ __all__ = [
     "scan_requirements_txt",
     "scan_safetensors_file",
     "scan_tar_archive",
+    "sniff_safetensors_file",
+    "sniff_safetensors_stream",
     "scan_tokenizer_config_json",
     "scan_zip_archive",
 ]

@@ -53,32 +53,61 @@ def parse_hf_target(target: str) -> tuple[str, str | None, str | None] | None:
     """
     raw = target.strip()
     if raw.startswith("hf://"):
-        rest = raw[len("hf://") :].strip("/")
+        try:
+            parsed_u = urllib.parse.urlsplit(raw)
+        except ValueError:
+            return None
+        if not parsed_u.netloc or "@" in parsed_u.netloc or ":" in parsed_u.netloc:
+            return None
+        rest = f"{parsed_u.netloc}{parsed_u.path}".strip("/")
         rev = None
         if "@" in rest:
             before, after = rest.split("@", 1)
             if "/" in after:
                 rev, fpath = after.split("/", 1)
-                return before, rev, fpath
-            return before, after, None
+                return before, urllib.parse.unquote(rev), urllib.parse.unquote(fpath)
+            return before, urllib.parse.unquote(after), None
         parts = rest.split("/")
         if len(parts) == 2:
             return f"{parts[0]}/{parts[1]}", None, None
         if len(parts) > 2:
-            return f"{parts[0]}/{parts[1]}", None, "/".join(parts[2:])
+            return f"{parts[0]}/{parts[1]}", None, urllib.parse.unquote("/".join(parts[2:]))
         return None
 
-    m = re.match(
-        r"^https?://huggingface\.co/([^/\s]+/[^/\s]+?)(?:/(?:blob|resolve|tree)/([^/\s]+)(?:/(.+))?)?/?$",
-        raw,
-    )
-    if m:
-        repo_id = m.group(1)
-        rev = m.group(2)
-        fpath = m.group(3)
-        if repo_id.split("/")[0] in ("collections", "datasets", "spaces", "settings", "docs"):
+    if raw.lower().startswith(("http://", "https://")):
+        try:
+            parsed_u = urllib.parse.urlsplit(raw)
+        except ValueError:
             return None
-        return repo_id, rev, fpath
+        if parsed_u.scheme.lower() in ("http", "https") and parsed_u.netloc.lower() in (
+            "huggingface.co",
+            "www.huggingface.co",
+        ):
+            m = re.match(
+                r"^/([^/\s]+/[^/\s]+?)(?:/(?:blob|resolve|tree)/([^/\s]+)(?:/(.+))?)?/?$",
+                parsed_u.path,
+            )
+            if m:
+                repo_id = m.group(1)
+                if repo_id.split("/")[0].lower() in (
+                    "collections",
+                    "datasets",
+                    "spaces",
+                    "settings",
+                    "docs",
+                    "organizations",
+                    "login",
+                    "join",
+                    "pricing",
+                    "blog",
+                    "models",
+                    "papers",
+                ):
+                    return None
+                rev = urllib.parse.unquote(m.group(2)) if m.group(2) else None
+                fpath = urllib.parse.unquote(m.group(3)).strip("/") if m.group(3) else None
+                return repo_id, rev, (fpath or None)
+        return None
 
     # Plain org/repo[@rev] shorthand (only if it does not look like a local path)
     if (
@@ -195,11 +224,16 @@ def fetch_hf_text_file(
     *,
     token: str | None = None,
     max_bytes: int = 2 * 1024 * 1024,
+    expected_size: int | None = None,
 ) -> str | None:
     """Download a small text/JSON/script file from a Hugging Face repo revision."""
     url = hf_resolve_url(repo_id, revision, file_path)
     try:
         data = _http_get_bytes(url, headers=get_hf_headers(token), max_bytes=max_bytes)
+        if expected_size is not None and expected_size > 0:
+            want = min(expected_size, max_bytes)
+            if len(data) < want:
+                raise OSError(f"short read fetching `{file_path}` ({len(data)}/{want} bytes)")
         return data.decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         if exc.code == 404:

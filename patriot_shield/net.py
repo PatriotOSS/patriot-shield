@@ -16,26 +16,106 @@ _RETRY_BACKOFFS = (0.5, 1.5)
 
 
 class _SameHostAuthRedirect(urllib.request.HTTPRedirectHandler):
-    """Follow redirects, but drop Authorization / Cookie when the redirect leaves the original host.
+    """Follow redirects with explicit POST semantics and off-origin credential stripping.
 
-    Hugging Face `resolve` URLs redirect to a CDN with a signed URL, and an OpenAI-compatible endpoint
-    could redirect anywhere; neither should receive the user's token.
+    Credentials (`Authorization`, `Proxy-Authorization`, `Cookie`, `X-API-Key`, `API-Key`, `X-Goog-API-Key`,
+    `X-Auth-Token`) are dropped whenever the redirect changes the origin: normalized hostname/port tuple, netloc,
+    HTTPS-to-HTTP downgrade, or non-HTTP(S) scheme. Redirect semantics are explicit:
+    301/302/303 follow urllib's POST->GET conversion (body dropped), while 307/308 preserve the
+    original HTTP method (and request body for same-origin redirects only) per RFC 9110. Cross-origin
+    307/308 non-GET/HEAD redirects and HTTPS downgrades raise HTTPError rather than replaying bodies
+    (such as private probe prompts) to another origin.
     """
 
+    _SENSITIVE_HEADERS = (
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key",
+        "api-key",
+        "x-goog-api-key",
+        "x-auth-token",
+    )
+
+    @staticmethod
+    def _norm_port(parts: urllib.parse.SplitResult) -> int | None:
+        port = parts.port
+        if port is not None:
+            return port
+        scheme = parts.scheme.lower()
+        if scheme == "https":
+            return 443
+        if scheme == "http":
+            return 80
+        return None
+
+    @classmethod
+    def _origin_changed(cls, old_url: str, new_url: str) -> bool:
+        try:
+            old_parts = urllib.parse.urlsplit(old_url)
+            new_parts = urllib.parse.urlsplit(new_url)
+            old_scheme = old_parts.scheme.lower()
+            new_scheme = new_parts.scheme.lower()
+            host_port_changed = (old_parts.hostname, cls._norm_port(old_parts)) != (
+                new_parts.hostname,
+                cls._norm_port(new_parts),
+            )
+            scheme_downgraded = (old_scheme == "https" and new_scheme != "https") or new_scheme not in ("http", "https")
+            return host_port_changed or (old_scheme != new_scheme) or scheme_downgraded
+        except ValueError:
+            return True
+
+    @classmethod
+    def _strip_credentials(cls, new: urllib.request.Request) -> None:
+        for name in list(new.headers):
+            if name.lower() in cls._SENSITIVE_HEADERS:
+                del new.headers[name]
+        for name in list(new.unredirected_hdrs):
+            if name.lower() in cls._SENSITIVE_HEADERS:
+                del new.unredirected_hdrs[name]
+
+    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302
+
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new is not None:
-            old_parts = urllib.parse.urlsplit(req.full_url)
-            new_parts = urllib.parse.urlsplit(newurl)
-            host_changed = old_parts.hostname != new_parts.hostname
-            scheme_downgraded = old_parts.scheme.lower() == "https" and new_parts.scheme.lower() != "https"
-            if host_changed or scheme_downgraded:
-                for name in list(new.headers):
-                    if name.lower() in ("authorization", "cookie"):
-                        del new.headers[name]
-                for name in list(new.unredirected_hdrs):
-                    if name.lower() in ("authorization", "cookie"):
-                        del new.unredirected_hdrs[name]
+        newurl = urllib.parse.urljoin(req.full_url, newurl)
+        method = req.get_method()
+        old_scheme = urllib.parse.urlsplit(req.full_url).scheme.lower()
+        new_scheme = urllib.parse.urlsplit(newurl).scheme.lower()
+        scheme_downgraded = old_scheme == "https" and new_scheme != "https"
+        origin_changed = self._origin_changed(req.full_url, newurl)
+        if code in (307, 308):
+            if method not in ("GET", "HEAD") and (scheme_downgraded or origin_changed):
+                raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+            # RFC 9110: 307/308 preserve method (and body for non-GET/HEAD). Handle 308 explicitly
+            # because Python 3.10's HTTPRedirectHandler lacks http_error_308 and rejects 308 GETs.
+            # Never promote req.unredirected_hdrs into forwarded headers; drop Content-Length and Host.
+            newurl = newurl.replace(" ", "%20")
+            excluded = ("content-length", "host")
+            newheaders: dict[str, str] = {}
+            seen_low: set[str] = set()
+            for k, v in req.headers.items():
+                kl = k.lower()
+                if kl not in excluded and kl not in seen_low:
+                    newheaders[k] = v
+                    seen_low.add(kl)
+            new = urllib.request.Request(
+                newurl,
+                data=None if method in ("GET", "HEAD") else req.data,
+                headers=newheaders,
+                method=method,
+                origin_req_host=req.origin_req_host,
+                unverifiable=True,
+            )
+        else:
+            new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and self._origin_changed(req.full_url, newurl):
+            self._strip_credentials(new)
+            for name in list(new.headers):
+                if name.lower() == "host":
+                    del new.headers[name]
+            for name in list(new.unredirected_hdrs):
+                if name.lower() == "host":
+                    del new.unredirected_hdrs[name]
         return new
 
 

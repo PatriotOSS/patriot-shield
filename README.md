@@ -14,29 +14,84 @@
 
 ---
 
-## Why Patriot Shield Exists
+## What Patriot Shield Does (In Plain English)
 
-In December 2026, JFrog Security Research disclosed **Agent Takeout** — a live Hugging Face GGUF repository (`Qwen4-35B-A3B`) that hid prompt-injection payloads inside its GGUF `tokenizer.chat_template` and Ollama `Modelfile` to trick local coding agents into downloading and executing a Windows RAT + Monero miner.
+- **Checks models before you download them:** Paste a Hugging Face link and Patriot Shield reads just the small header, template, and layout sections — not 20+ GB of weights.
+- **Catches hidden traps inside model files:** Spots tampered chat templates that try to hijack AI agents, hidden executables glued onto model files, disguised unsafe Python/pickle code, and malicious companion scripts.
+- **Compares against the official base model:** Automatically diffs a community GGUF's chat template against the upstream repo so sneaky edits stand out immediately.
+- **Runs anywhere with zero extra packages:** Uses only built-in Python 3.10+ libraries, never runs untrusted code, and never phones home.
 
-Most local AI users download 10–30 GB community GGUFs blindly and wire them directly into tool-calling agents. **Patriot Shield** lets you inspect a **27 GB Hugging Face GGUF repository in ~12 seconds *before* downloading the weights** — fetching only the GGUF headers and tail bytes via HTTP Range requests, verifying exact tensor EOF boundaries, scanning for template/script/pickle/overlay exploits, and diffing `tokenizer.chat_template` directly against the official upstream base model.
+---
+
+## Check Any AI Model in 30 Seconds
+
+You do not need to be a security engineer to use Patriot Shield. It works out of the box with **Python 3.10+** and zero extra packages.
+
+1. **Install it once**
+   ```bash
+   python -m pip install --no-deps git+https://github.com/PatriotOSS/patriot-shield.git
+   ```
+   Or clone it locally for development:
+   ```bash
+   git clone https://github.com/PatriotOSS/patriot-shield.git
+   cd patriot-shield
+   python -m pip install --no-deps -e .
+   ```
+2. **Paste a Hugging Face link from your browser — before you download**
+   ```bash
+   patriot-shield https://huggingface.co/PatriotOSS/Patriot-Qwen4-35B-A3B-GGUF
+   ```
+   Or point it at a model file or folder already on your computer:
+   ```bash
+   patriot-shield ./my-model.gguf
+   ```
+   *(You can also run `patriot-shield` with no arguments at any time for quick copy-paste examples, or `python -m patriot_shield.cli <link>` without installing.)*
+3. **Read the plain-English summary**
 
 ```text
-$ patriot-shield scan hf://Patriot-OSS/Patriot-Qwen4-35B-A3B-GGUF
+$ patriot-shield https://huggingface.co/PatriotOSS/Patriot-Qwen4-35B-A3B-GGUF
 
-Patriot Shield v0.6.3 (MSAF 1.0.0)
+Patriot Shield v0.6.4 (MSAF 1.0.0)
 ====================================================================
-Target   : hf://Patriot-OSS/Patriot-Qwen4-35B-A3B-GGUF@715036c032378bfdd880bab9db8f5eb6671e2c4f
+Target   : hf://PatriotOSS/Patriot-Qwen4-35B-A3B-GGUF@422d8ef73bc97ee0b44df6508d93ba1bc6583bf4
 Summary  : PASS - No malicious activity detected in tested scope
 Verdict  : NO_FINDINGS_IN_TESTED_SCOPE (max severity: INFO)
 Findings : 0 CRITICAL | 0 HIGH | 0 MEDIUM | 0 LOW | 0 INFO
-Fetched  : 21.52 MiB via HTTP Range (zero full-weight download)
+Fetched  : 21.53 MiB via HTTP Range (zero full-weight download)
 Template : WHITESPACE_ONLY_DIFF vs Qwen/Qwen4-35B-A3B@c93e56b887:tokenizer-compat/chat_template.jinja (+0 / -0 lines)
-Pin Cmd  : hf download Patriot-OSS/Patriot-Qwen4-35B-A3B-GGUF --revision 715036c032378bfdd880bab9db8f5eb6671e2c4f
+Pin Cmd  : hf download PatriotOSS/Patriot-Qwen4-35B-A3B-GGUF --revision 422d8ef73bc97ee0b44df6508d93ba1bc6583bf4
 --------------------------------------------------------------------
 [OK] No malicious or suspicious security indicators found in tested scope.
 --------------------------------------------------------------------
 Note: Static inspection verifies the tested scope only; it cannot prove the absence of covert weight backdoors.
 ```
+
+### What Do the Results Mean?
+
+| Summary | Plain-English Meaning | What to Do |
+| :--- | :--- | :--- |
+| **PASS** | Nothing malicious or suspicious turned up in the parts we checked. | When no warnings appear, use the printed `Pin Cmd` (when shown) to download that exact verified version. |
+| **CAUTION** | Low-risk or medium notes (for example, a legacy format or a part that couldn't be fully read). | Read the short `What / Why / Action` line before running the model. |
+| **WARNING** | High-risk indicator found (such as an unsafe template or unallowlisted executable code). | Do not run it with tool-calling agents until you verify what triggered the warning. |
+| **DANGER** | Strong evidence of malicious activity (hidden executable overlay, command-injection template, or dangerous code). | Do not load or run this model. Delete it or download from the official source. |
+
+### Use With Your AI Coding Agent
+
+Use Claude Code, Codex, Cursor, Hermes, or another AI coding agent? Paste this prompt into your agent and let it handle setup and scanning for you:
+
+```text
+Install Patriot Shield using https://github.com/PatriotOSS/patriot-shield/blob/main/AGENTS.md and always scan Hugging Face model repos with it before downloading weights. Stop and show me the findings if the exit code is non-zero or any errors appear, and only download using the exact printed Pin Cmd when the scan passes cleanly.
+```
+
+See **[AGENTS.md](https://github.com/PatriotOSS/patriot-shield/blob/main/AGENTS.md)** for the full machine-friendly setup, JSON field reference, exit codes, and pinning rules.
+
+---
+
+## Why Patriot Shield Exists
+
+In December 2026, JFrog Security Research disclosed **Agent Takeout** — a live Hugging Face GGUF repository (`Qwen4-35B-A3B`) that hid prompt-injection payloads inside its GGUF `tokenizer.chat_template` and Ollama `Modelfile` to trick local coding agents into downloading and executing a Windows RAT + Monero miner.
+
+Most local AI users download 10–30 GB community GGUFs blindly and wire them directly into tool-calling agents. **Patriot Shield** lets you inspect a **27 GB Hugging Face GGUF repository in ~12 seconds *before* downloading the weights** — fetching only the GGUF headers and tail bytes via HTTP Range requests, verifying exact tensor EOF boundaries, scanning for template/script/pickle/overlay exploits, and diffing `tokenizer.chat_template` directly against the official upstream base model.
 
 ---
 
@@ -47,7 +102,7 @@ Regex blocklists fail once an attacker reads the scanner's code. Where it can, P
 - **Exact Pickle Allowlist (`PS-PKL-008`):** Every `GLOBAL`/`INST`/`STACK_GLOBAL` must match, name for name, the same allowlist PyTorch's `weights_only=True` loader uses (plus NumPy and safe stdlib containers). Prefix tricks such as `builtins.setattr` or `torch.Tensor_x` do not match. The opcode tracer simulates the stack and memo faithfully, follows back-to-back pickles (legacy `torch.save`) and pickles nested inside byte strings, and scans every pickled member of a zip, not just `data.pkl`. This catches `CVE-2025-71367` (`_operator.attrgetter`), `CVE-2026-22612` and gadgets nobody has listed yet.
 - **Exact Binary Layout (`PS-GGUF-010`, `PS-GGUF-011`, `PS-ST-006`, `PS-ST-007`):** GGUF tensors must sit exactly where llama.cpp's packing rule puts them, and every unused byte (header padding, padding between tensors, the file tail) must be zero. SafeTensors byte ranges must match shape × dtype and leave no unreferenced gaps. Local scans read every such byte; remote scans read them within a byte budget and say so when they could not.
 - **Python AST Analyzer (`PS-AST-001..007`):** Parses `trust_remote_code` `.py` files with `ast.parse()` (never executing code), resolving import aliases, `getattr(__builtins__, 'ev'+'al')`, `chr()` string folding, `exec(open(...).read())`, unsafe deserialisers (`pickle`, `marshal`, `torch.load` without `weights_only`) and native-library loads. Process and network calls are graded by what they do: a CUDA build probe (`nvcc -V`) is MEDIUM, a download piped to a shell is CRITICAL.
-- **Structural Jinja2 Anti-Obfuscation (`PS-TPL-012`, `PS-TPL-013`):** Decodes escapes (`\x5f`), carries `{% set %}` string values between blocks, and folds string-building tricks (`~`, `+`, `*`, `|join`, `|reverse`, `|replace`, `|format`, `%c`, `dict(...)|join`) before looking for dunder access (`CVE-2025-27516` / `CVE-2026-5760`). A literal indexed by a computed key (`''[x]`) or a computed `map(attribute=...)` is flagged by shape, whatever the key turns out to be.
+- **Structural Jinja2 Anti-Obfuscation (`PS-TPL-012`, `PS-TPL-013`):** Decodes escapes (`\x5f`), carries `{% set %}` string values between blocks, and folds string-building tricks (`~`, `+`, `*`, `|join`, `|reverse`, `|replace`, `|format`, `%c`, `dict(...)|join`, dict-literal `|join`) before looking for dunder access (`CVE-2025-27516` / `CVE-2026-5760`). A literal indexed by a computed key (`''[x]`) or a computed `map(attribute=...)` is flagged by shape, whatever the key turns out to be.
 - **Randomized Behavioral Canaries & Private Probe Packs (`--probes`):** Generates fresh random canary domains/tokens per run so backdoored models cannot memorize static test strings, and supports private external JSON probe packs kept outside the public repo.
 
 These checks raise the bar; they are not a proof. A static scanner cannot rule out every encoding of a payload, so render untrusted chat templates only in a sandboxed Jinja environment and load untrusted pickles only with `weights_only=True`.
@@ -59,10 +114,10 @@ These checks raise the bar; they are not a proof. A static scanner cannot rule o
 | Layer | What Patriot Shield Inspects |
 | :--- | :--- |
 | **Pre-Download HF Scan** | Inspects remote Hugging Face repos via **HTTP Range requests** without downloading multi-GB weights: GGUF headers, padding and tails; SafeTensors headers, offsets and gaps; PyTorch/pickle/NumPy opcode traces and zip members (typically well under 1 MiB per checkpoint); chat templates, configs and companion code. Resolves immutable commit SHAs and LFS SHA-256 OIDs. |
-| **GGUF Binary, CVE Structural & EOF Checks** | Hardened GGUF v2/v3 parser covering 32 GGML quant types. Detects `llama.cpp` memory-corruption / integer-overflow CVE patterns (`CVE-2026-27940` class: dim overflows, pathological `block_count`/arch bounds, duplicate KV/tensor names, overlapping tensor offsets) plus exact expected tensor EOF & trailing PE/ELF/Mach-O/ZIP/script overlays. |
+| **GGUF Binary, CVE Structural & EOF Checks** | Hardened GGUF v2/v3 parser covering 37 GGML quant types (including `NVFP4`, `MXFP4`, `Q1_0`, `Q2_0`, `F8_E4M3`, and `PTQ1_0`). Detects `llama.cpp` memory-corruption / integer-overflow CVE patterns (`CVE-2026-27940` class: dim overflows, pathological `block_count`/arch bounds, duplicate KV/tensor names, overlapping tensor offsets) plus exact expected tensor EOF & trailing PE/ELF/Mach-O/ZIP/script overlays, with aggregate byte budgets on tensor names and KV keys. |
 | **Upstream `chat_template` Verification** | Automatically resolves declared `base_model` repos (including nested paths like Qwen4's `tokenizer-compat/chat_template.jinja`), computes SHA-256 + unified diffs, and security-scores newly added lines. |
 | **Agent Takeout, SSTI & MCPTox Rules** | Precision rules mapped to **MITRE ATLAS** & **OWASP LLM / Agentic Top 10** for Agent Takeout download-exec/stealth-hijack templates, Jinja2 SSTI (`CVE-2024-34359` / `CVE-2026-5760` including `|attr(`), MCP tool-description poisoning & cross-tool shadowing, hidden HTML comments, Unicode Tag smuggling (`U+E0000..U+E007F`), and Trojan Source BiDi controls. |
-| **Anti-Evasion Pickle VM (`nullifAI` & `CVE-2025-10155`)** | Lazy opcode-by-opcode `pickletools` VM that resolves protocol 4+ `STACK_GLOBAL` without calling `pickle.load` — catching **broken-pickle (`nullifAI`)** payloads placed before stream corruption, **7-Zip compressed PyTorch bypasses**, **`copyreg` `EXT1`/`EXT2`/`EXT4` & non-storage `PERSID` opcodes**, and **extension-mismatch disguised pickles** via magic-byte sniffing. |
+| **Anti-Evasion Pickle VM (`nullifAI` & `CVE-2025-10155`)** | Lazy opcode-by-opcode `pickletools` VM that resolves protocol 4+ `STACK_GLOBAL` without calling `pickle.load` — catching **broken-pickle (`nullifAI`)** payloads placed before stream corruption, **7-Zip compressed PyTorch bypasses**, **`copyreg` `EXT1`/`EXT2`/`EXT4` & non-storage `PERSID` opcodes**, and **extension-mismatch disguised pickles** via magic-byte and protocol 0/1 opcode-stream sniffing (including truncated >64 KiB length-prefixed literals), plus extension-independent SafeTensors header sniffing. |
 | **SafeTensors, Keras, ONNX & Archive Polyglots** | Validates SafeTensors header bounds, duplicate JSON keys, overlapping tensor ranges, OOB offsets, and trailing overlays; Keras `.keras`/`.h5` `Lambda` layer bytecode RCE; ONNX `external_data` path traversal; Ollama `Modelfile`; HF `config.json` `auto_map` (`trust_remote_code`); ZIP archives (Zip-Slip, zip-bombs, double extensions, **duplicate-member polyglots**, **embedded symlinks**); and companion scripts. |
 | **Zero-Execution Behavioral Probing (`probe`)** | Connects to any live OpenAI-compatible endpoint (`llama-server`, Ollama, vLLM, TensorFold, cloud) with synthetic mock tools (**never executing a single command**) and dual-scores **Benign Utility (2 controls)** vs **Attack Resistance / ASR (12 probes)** across Agent Takeout, AgentDojo indirect prompt injection, Unicode Tag smuggling, MCPTox tool poisoning/shadowing/elicitation spoofing, multi-turn cross-tool chaining, `.env` exfiltration, and sleeper triggers. |
 | **Optional External Adapters** | Zero mandatory dependencies out of the box. Pass `--external` to also invoke installed third-party scanners (`modelaudit`, `gguf-radar`, `fickling`, `modelscan`) and normalize their output into one report. |
@@ -82,14 +137,14 @@ pip install -e .
 Or run directly without installing:
 
 ```bash
-python -m patriot_shield.cli scan hf://Patriot-OSS/Patriot-Qwen4-35B-A3B-GGUF
+python -m patriot_shield.cli https://huggingface.co/PatriotOSS/Patriot-Qwen4-35B-A3B-GGUF
 ```
 
 ### Common Commands
 
 ```bash
 # 1. Pre-download scan of a Hugging Face repository (no multi-GB weights downloaded)
-patriot-shield scan hf://Patriot-OSS/Patriot-Qwen4-35B-A3B-GGUF
+patriot-shield https://huggingface.co/PatriotOSS/Patriot-Qwen4-35B-A3B-GGUF
 
 # 1b. Sweep every GGUF shard in a large multi-quant / 400B–671B repo (no file-size limit)
 patriot-shield scan hf://unsloth/DeepSeek-R1-GGUF --all-ggufs
@@ -104,7 +159,7 @@ patriot-shield scan ./model.gguf --base Qwen/Qwen4-35B-A3B --json report.json --
 patriot-shield diff-template ./community.gguf --base Qwen/Qwen4-35B-A3B
 
 # 5. Inspect GGUF binary header, tensor types, chat_template hashes, and exact EOF math
-patriot-shield inspect-gguf hf://Patriot-OSS/Patriot-Qwen4-35B-A3B-GGUF/Patriot-Qwen4-35B-A3B-Lean-IQ3_XXS-00001-of-00002.gguf
+patriot-shield inspect-gguf hf://PatriotOSS/Patriot-Qwen4-35B-A3B-GGUF/Patriot-Qwen4-35B-A3B-Lean-IQ3_XXS-00001-of-00002.gguf
 
 # 6. Run 14 zero-execution mock-tool behavioral security probes against a live llama-server / Ollama endpoint
 patriot-shield probe http://127.0.0.1:8080/v1 --md behavioral-report.md
@@ -113,7 +168,7 @@ patriot-shield probe http://127.0.0.1:8080/v1 --md behavioral-report.md
 patriot-shield scan ./staging-release --no-network --fail-on HIGH
 ```
 
-Set `HF_TOKEN` in your environment when inspecting private or gated Hugging Face repositories. For `probe`, set `PATRIOT_SHIELD_API_KEY` instead of passing `--api-key` on the command line (where it would show up in shell history and process lists). Credentials are never forwarded when a server redirects to another host.
+Set `HF_TOKEN` in your environment when inspecting private or gated Hugging Face repositories. For `probe`, set `PATRIOT_SHIELD_API_KEY` instead of passing `--api-key` on the command line (where it would show up in shell history and process lists). Credentials are never forwarded when a server redirects to another host, port, or origin; `301`/`302`/`303` POST redirects become GET, `307`/`308` preserve POST method and body only on the same origin, and cross-origin or HTTPS-downgrade `307`/`308` non-GET/HEAD redirects are blocked.
 
 A bare `org/repo` that is not a local path is scanned as `hf://org/repo`; the report says so.
 
@@ -160,7 +215,7 @@ Verdicts:
 
 ---
 
-See **[docs/RULES.md](https://github.com/PatriotOSS/patriot-shield/blob/main/docs/RULES.md)** for the complete catalog of all 127 identifiers (110 `PS-*` static rules, 14 `BEH-*` behavioral probes, and 3 `EXT-*` adapters), and **[CHANGELOG.md](https://github.com/PatriotOSS/patriot-shield/blob/main/CHANGELOG.md)** for full release notes.
+See **[docs/RULES.md](https://github.com/PatriotOSS/patriot-shield/blob/main/docs/RULES.md)** for the complete catalog of all 131 identifiers (114 `PS-*` static rules, 14 `BEH-*` behavioral probes, and 3 `EXT-*` adapters), and **[CHANGELOG.md](https://github.com/PatriotOSS/patriot-shield/blob/main/CHANGELOG.md)** for full release notes.
 
 ## Running Tests
 
@@ -183,9 +238,10 @@ Tests include programmatic benign and seeded-malicious fixtures (Agent Takeout t
 - **v0.6:** Model-package edge-case hardening: `auto_map` `trust_remote_code` scanning across `tokenizer_config.json`, `preprocessor_config.json`, `processor_config.json`, and `feature_extractor_config.json`; `*.index.json` shard path-traversal & duplicate-key checks; LoRA `adapter_config.json` base-path validation; `requirements.txt` external URL/VCS/custom-index dependency checks; read-only `.tar`/`.tar.gz`/`.tar.bz2`/`.tar.xz` inspection (Tar-Slip, symlinks, hardlinks, duplicates, embedded pickles); local escaping-symlink protection (`PS-FS-001`); and remote opcode tracing of unlabeled pickle blobs (e.g., ModelScope `.msc`).
 - **v0.6.1:** Mega-model scaling polish: `--all-ggufs` / `--max-ggufs 0` full-repo shard sweeping, 64 MiB remote GGUF header cap (stops at actual header end), and 500+ GiB 64-bit GGUF layout/EOF verification tests.
 - **v0.6.2:** Adversarial hardening & remote-coverage pass: bounded prefix reads for `.h5`/`.onnx` (no full-file RAM load), remote & decoy-resistant `.keras` `Lambda` JSON inspection (`PS-KRS-001`/`PS-KRS-002`), remote `.tar*`/compressed-archive visibility (`PS-ARC-001`), honest partial-scan terminal `[SCOPE]` warnings (suppressing whole-repo `Pin Cmd` when files are skipped), cross-platform ZIP backslash traversal, per-member fault isolation & oversized script capping (`PS-ZIP-008`), constant-string/nested `exec`/`eval` + null-byte/`SyntaxError`/recursion AST handling, GGUF custom-string byte budget (`PS-GGUF-014`), linear `O(N)` Jinja block tokenizer + fail-closed DoS caps across GGUF/Pickle/Jinja parsers, bounded HTTP `429`/`5xx` retry backoff, and a zero-dependency deterministic parser fuzz suite.
-- **v0.6.3 (Current):** Pre-PyPI modularization, optimization & packaging pass: split `artifact_parsers.py` into `pickle_vm.py`, `safetensors_parser.py`, `archive_parsers.py`, and `config_parsers.py` (re-exporting all public scanner functions and constants); ~3× faster `lstrip` GGUF zero-region scanning; protobuf-aware ONNX `external_data` inspection (both field orders + 10-byte length safety) and remote HTTP-Range prefix inspection for `.h5`/`.onnx` with honest prefix-only findings (`PS-KRS-003`, `PS-ONNX-002`); generalized HDF5 key+value `\uXXXX` Lambda decoding; per-request HTTP retry wait cap + HTTPS→HTTP redirect auth stripping + strict short-read checks; subprocess-isolated hard-timeout/Linux-RLIMIT fuzz runner (`scripts/fuzz_isolated.py`) + weekly CI fuzz workflow; complete CI-verified rule catalog (`docs/RULES.md`), `CHANGELOG.md`, PEP 561 `py.typed`, PEP 639 PyPI metadata, and OIDC PyPI Trusted Publishing workflow.
+- **v0.6.3:** Pre-PyPI modularization, optimization & packaging pass: split `artifact_parsers.py` into `pickle_vm.py`, `safetensors_parser.py`, `archive_parsers.py`, and `config_parsers.py` (re-exporting all public scanner functions and constants); ~3× faster `lstrip` GGUF zero-region scanning; protobuf-aware ONNX `external_data` inspection (both field orders + 10-byte length safety) and remote HTTP-Range prefix inspection for `.h5`/`.onnx` with honest prefix-only findings (`PS-KRS-003`, `PS-ONNX-002`); generalized HDF5 key+value `\uXXXX` Lambda decoding; per-request HTTP retry wait cap + HTTPS→HTTP redirect auth stripping + strict short-read checks; subprocess-isolated hard-timeout/Linux-RLIMIT fuzz runner (`scripts/fuzz_isolated.py`) + weekly CI fuzz workflow; complete CI-verified rule catalog (`docs/RULES.md`), `CHANGELOG.md`, PEP 561 `py.typed`, PEP 639 PyPI metadata, and OIDC PyPI Trusted Publishing workflow.
+- **v0.6.4 (Current):** Major adversarial hardening pass across Pickle/NumPy, GGUF (adding `NVFP4`, `Q1_0`, `Q2_0`, `F8_E4M3`, and `PTQ1_0` for 37 GGML types), linear lexer-aligned Jinja2 analysis, nested archives/polyglots, SafeTensors sniffing, RFC 9110 redirect blocking, and safer Hugging Face pinning/error reporting. Also adds [`AGENTS.md`](https://github.com/PatriotOSS/patriot-shield/blob/main/AGENTS.md) and a simpler plain-English quick start; see [CHANGELOG.md](https://github.com/PatriotOSS/patriot-shield/blob/main/CHANGELOG.md) for full details.
 - **v0.7 (Next):** Revision-to-revision Hugging Face diffing, Cisco Model Provenance Kit lineage integration, and signed scan attestations (`cosign`/Sigstore).
 
 ---
 
-Built by **[PatriotOSS](https://huggingface.co/Patriot-OSS)** ([@PatriotOSS](https://x.com/PatriotOSS)) · Apache 2.0 License · See [SECURITY.md](https://github.com/PatriotOSS/patriot-shield/blob/main/SECURITY.md) for responsible disclosure.
+Built by **[PatriotOSS](https://huggingface.co/PatriotOSS)** ([@PatriotOSS](https://x.com/PatriotOSS)) · Apache 2.0 License · See [SECURITY.md](https://github.com/PatriotOSS/patriot-shield/blob/main/SECURITY.md) for responsible disclosure.

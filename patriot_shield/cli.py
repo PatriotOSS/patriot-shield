@@ -32,6 +32,8 @@ def _render_terminal_summary(report: AssessmentReport) -> str:
     c = d["counts"]
     verdict = d["verdict"]
     plain = VERDICT_PLAIN_ENGLISH.get(verdict, verdict)
+    if verdict == "REVIEW_RECOMMENDED" and c["MEDIUM"] == 0 and not d["errors"]:
+        plain = "CAUTION - Low-risk note(s) only (no malicious indicators found)"
     lines = [
         f"Patriot Shield v{__version__} (MSAF {d['schema_version']})",
         "=" * 68,
@@ -70,6 +72,8 @@ def _render_terminal_summary(report: AssessmentReport) -> str:
 
     if verdict == "SCAN_ERROR" and not security_findings:
         lines.append("[!!] The scan did not complete, so nothing here is vouched for. See the warnings below.")
+    elif d["errors"] and not security_findings:
+        lines.append("[!!] No malicious indicators found in inspected files, but parts of the scan failed. See warnings below.")
     elif not security_findings:
         lines.append("[OK] No malicious or suspicious security indicators found in tested scope.")
     else:
@@ -198,7 +202,7 @@ def _inspect_gguf(args: argparse.Namespace) -> int:
     else:
         parsed = parse_hf_target(args.target)
         if not parsed or not parsed[2]:
-            print("Error: Provide a local .gguf path or hf://org/repo/file.gguf URL.", file=sys.stderr)
+            print("Error: Provide a local .gguf path, https://huggingface.co/... file URL, or hf://org/repo/file.gguf URL.", file=sys.stderr)
             return 1
         repo_id, rev, fpath = parsed
         meta = fetch_hf_repo_metadata(repo_id, revision=rev, token=args.token)
@@ -260,16 +264,52 @@ class _Parser(argparse.ArgumentParser):
         self.exit(EXIT_ERROR, f"{self.prog}: error: {message}\n")
 
 
+_QUICK_START_TEXT = """Patriot Shield v{version} - Check any open-weight AI model before you run it.
+
+Quick examples (no `scan` word needed):
+  patriot-shield https://huggingface.co/PatriotOSS/Patriot-Qwen4-35B-A3B-GGUF
+  patriot-shield ./my-model.gguf
+  patriot-shield ./my-model-folder
+
+Other commands:
+  patriot-shield probe http://127.0.0.1:8080/v1   Test a live local model server
+  patriot-shield --help                            Show all options
+"""
+
+_KNOWN_SUBCOMMANDS = frozenset(("scan", "inspect-gguf", "diff-template", "probe"))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(
         prog="patriot-shield",
         description="Read-only local & pre-download security scanner for open-weight AI models (GGUF, SafeTensors, Pickle, Modelfiles, HF repos).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  patriot-shield https://huggingface.co/PatriotOSS/Patriot-Qwen4-35B-A3B-GGUF\n"
+            "  patriot-shield ./my-model.gguf\n"
+            "  patriot-shield scan hf://PatriotOSS/Patriot-Qwen4-35B-A3B-GGUF --all-ggufs\n"
+            "  patriot-shield probe http://127.0.0.1:8080/v1\n"
+        ),
     )
     parser.add_argument("--version", action="version", version=f"patriot-shield {__version__}")
     sub = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
 
-    p_scan = sub.add_parser("scan", help="Scan a local file, model directory, or Hugging Face repo (hf://org/repo).")
-    p_scan.add_argument("target", help="Local path or Hugging Face repo/URL (e.g. hf://Patriot-OSS/Patriot-Qwen4-35B-A3B-GGUF).")
+    p_scan = sub.add_parser(
+        "scan",
+        help="Scan a Hugging Face URL, local file, or model folder (you can also omit `scan`).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  patriot-shield https://huggingface.co/PatriotOSS/Patriot-Qwen4-35B-A3B-GGUF\n"
+            "  patriot-shield ./my-model.gguf --no-network\n"
+            "  patriot-shield hf://org/repo --all-ggufs\n"
+        ),
+    )
+    p_scan.add_argument(
+        "target",
+        help="Paste a Hugging Face URL (https://huggingface.co/owner/model), hf://org/repo, or a local file/folder path.",
+    )
     p_scan.add_argument("--base", help="Official upstream base model repo/file to diff chat_template against.")
     p_scan.add_argument("--no-base-diff", action="store_true", help="Disable automatic base_model chat_template diff.")
     p_scan.add_argument("--no-network", action="store_true", help="Strictly offline mode (disables HF API & base template lookups).")
@@ -298,7 +338,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.set_defaults(func=_cmd_scan)
 
     p_gguf = sub.add_parser("inspect-gguf", help="Inspect GGUF header, chat templates, and EOF layout (local or remote HF URL).")
-    p_gguf.add_argument("target", help="Local .gguf path or hf://org/repo/model.gguf")
+    p_gguf.add_argument("target", help="Local .gguf path, https://huggingface.co/... file URL, or hf://org/repo/model.gguf")
     p_gguf.add_argument("--token", help="Optional Hugging Face token.")
     p_gguf.set_defaults(func=_cmd_inspect_gguf)
 
@@ -339,8 +379,14 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(errors="backslashreplace")  # type: ignore[union-attr]
         except (AttributeError, ValueError):
             pass
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if not raw_args:
+        print(_QUICK_START_TEXT.format(version=__version__).rstrip())
+        return EXIT_OK
+    if not raw_args[0].startswith("-") and raw_args[0] not in _KNOWN_SUBCOMMANDS:
+        raw_args = ["scan", *raw_args]
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_args)
     return int(args.func(args))
 
 

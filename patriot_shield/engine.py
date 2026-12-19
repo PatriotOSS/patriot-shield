@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import re
 from typing import Any
+import urllib.parse
+import zipfile
 
 from .adapters import run_external_adapters
 from .ast_analyzer import scan_python_ast
@@ -33,9 +35,19 @@ from .artifact_parsers import (
     scan_tokenizer_config_json,
     scan_zip_archive,
     SCRIPT_EXTS,
+    SNIFF_SAMPLE_BYTES,
+    sniff_safetensors_file,
+    sniff_safetensors_stream,
 )
 from .gguf_parser import GGUFInspectResult, scan_local_gguf, scan_remote_gguf
 from .jinja_analyzer import scan_jinja_template_structural
+from .pickle_vm import (
+    _check_trailing_zip,
+    _confirmed_pickle_trace,
+    _has_explicit_pickle_header,
+    _is_trivial_pure_data_pickle,
+    _is_truncated_pickle_literal,
+)
 from .hf_remote import (
     fetch_hf_repo_metadata,
     fetch_hf_text_file,
@@ -78,6 +90,67 @@ COMPRESSED_MAGIC = (
     (b"\x1f\x8b", "gzip"), (b"BZh", "bzip2"), (b"\xfd7zXZ\x00", "xz"), (b"\x28\xb5\x2f\xfd", "zstd"),
     (b"7z\xbc\xaf\x27\x1c", "7-Zip"), (b"Rar!", "RAR"),
 )
+
+
+_SAFE_REPO_RE = re.compile(r"\A[A-Za-z0-9._/-]+\Z")
+_IMMUTABLE_SHA_RE = re.compile(r"\A[0-9a-fA-F]{40}\Z")
+_SAFE_PATH_RE = re.compile(r"\A[A-Za-z0-9._/@ -]+\Z")
+
+
+def _has_control_chars(val: str) -> bool:
+    return any(ord(c) < 32 or ord(c) == 127 for c in val)
+
+
+def _sanitize_target_display(target: str) -> str:
+    """Strip query strings, fragments, and userinfo from URL targets before storing or displaying."""
+    raw = target.strip()
+    if raw.lower().startswith(("http://", "https://", "hf://")):
+        try:
+            u = urllib.parse.urlsplit(raw)
+            netloc = u.netloc.rsplit("@", 1)[-1] if "@" in u.netloc else u.netloc
+            return urllib.parse.urlunsplit((u.scheme, netloc, u.path, "", ""))
+        except ValueError:
+            scheme = raw.split("://", 1)[0].lower() if "://" in raw else "url"
+            if not (scheme.isascii() and scheme.isalpha()):
+                scheme = "url"
+            return f"{scheme}://<malformed-url>"
+    return raw
+
+
+def _format_pinned_download_cmd(
+    repo_id: str,
+    revision: str,
+    specific_file: str | None = None,
+    *,
+    matched_prefix: bool = False,
+) -> str | None:
+    """Build a copy-paste-safe cross-platform `hf download` command, or None if unsafe/unpinned."""
+    if not repo_id or repo_id.startswith("-") or _has_control_chars(repo_id) or not _SAFE_REPO_RE.fullmatch(repo_id):
+        return None
+    if not revision or _has_control_chars(revision) or not _IMMUTABLE_SHA_RE.fullmatch(revision):
+        return None
+    if specific_file and not matched_prefix:
+        if (
+            specific_file.startswith("-")
+            or _has_control_chars(specific_file)
+            or not _SAFE_PATH_RE.fullmatch(specific_file)
+            or ".." in specific_file.split("/")
+        ):
+            return None
+        rendered = f'"{specific_file}"' if " " in specific_file else specific_file
+        return f"hf download {repo_id} {rendered} --revision {revision}"
+    if specific_file and matched_prefix:
+        prefix_dir = specific_file.strip("/")
+        if (
+            not prefix_dir
+            or prefix_dir.startswith("-")
+            or _has_control_chars(prefix_dir)
+            or not _SAFE_PATH_RE.fullmatch(prefix_dir)
+            or ".." in prefix_dir.split("/")
+        ):
+            return None
+        return f'hf download {repo_id} --include "{prefix_dir}/*" --revision {revision}'
+    return f"hf download {repo_id} --revision {revision}"
 
 
 def sha256_file(path: Path) -> str:
@@ -186,6 +259,10 @@ def _scan_text_companion(text: str, rel: str, filename: str) -> tuple[dict[str, 
     return templates, findings
 
 
+def _is_content_hash_blob_name(name: str) -> bool:
+    return bool(re.match(r"^(?:sha256[-:])?[0-9a-f]{40,64}$", name.lower()))
+
+
 def _scan_local_file(
     path: Path,
     rel: str,
@@ -204,11 +281,8 @@ def _scan_local_file(
     # Magic-byte sniffing to defeat extension-mismatch disguised pickles (CVE-2025-10155)
     head = b""
     if size > 0:
-        try:
-            with path.open("rb") as hf:
-                head = hf.read(64)
-        except Exception:
-            head = b""
+        with path.open("rb") as hf:
+            head = hf.read(min(size, SNIFF_SAMPLE_BYTES))
 
     exec_kind = next((label for sig, label in EXEC_MAGIC if head.startswith(sig)), None)
     if exec_kind and ext not in BIN_EXTS and ext not in (".safetensors", ".gguf", ".txt", ".md", ".json"):
@@ -230,28 +304,60 @@ def _scan_local_file(
         )
         return rec, templates, inferred_base, findings
 
-    if ext not in PICKLE_EXTS and looks_like_pickle_magic(head):
-        rec["format"] = "disguised_pickle"
-        findings.append(
-            Finding(
-                rule_id="PS-FMT-001",
-                category="extension_mismatch_pickle",
-                severity="HIGH",
-                confidence="HIGH",
-                title="Python Pickle payload disguised under non-pickle extension (CVE-2025-10155 pattern)",
-                location=rel,
-                detail=f"File `{rel}` begins with Python pickle magic bytes despite extension `{ext or '(none)'}`.",
-                evidence=f"head_hex={head[:12].hex()}",
-                remediation="Inspect or quarantine; extension mismatches are used to bypass filename-based model scanners.",
-                mitre_atlas="AML.T0010",
-                owasp_llm="LLM04:2025 Supply Chain",
+    if (
+        ext not in PICKLE_EXTS
+        and not head.startswith(b"GGUF")
+        and (
+            _has_explicit_pickle_header(head)
+            or (
+                not (ext == ".safetensors" and sniff_safetensors_file(path, size=size))
+                and (looks_like_pickle_magic(head) or _is_truncated_pickle_literal(head))
             )
         )
+    ):
         with path.open("rb") as pf:
             pmeta, pfindings = scan_pickle_bytes(pf, rel, total_size=size)
-        rec["pickle"] = pmeta
-        findings.extend(pfindings)
-        return rec, templates, inferred_base, findings
+        is_st_collision = sniff_safetensors_file(path, size=size)
+        confirmed = (
+            _confirmed_pickle_trace(pmeta, pfindings, allow_bare_global=True)
+            and not _is_trivial_pure_data_pickle(pmeta, pfindings)
+            if is_st_collision
+            else (_has_explicit_pickle_header(head) or _confirmed_pickle_trace(pmeta, pfindings))
+        )
+        if confirmed:
+            rec["format"] = "disguised_pickle"
+            findings.append(
+                Finding(
+                    rule_id="PS-FMT-001",
+                    category="extension_mismatch_pickle",
+                    severity="HIGH",
+                    confidence="HIGH",
+                    title="Python Pickle payload disguised under non-pickle extension (CVE-2025-10155 pattern)",
+                    location=rel,
+                    detail=f"File `{rel}` begins with Python pickle magic bytes despite extension `{ext or '(none)'}`.",
+                    evidence=f"head_hex={head[:12].hex()}",
+                    remediation="Inspect or quarantine; extension mismatches are used to bypass filename-based model scanners.",
+                    mitre_atlas="AML.T0010",
+                    owasp_llm="LLM04:2025 Supply Chain",
+                )
+            )
+            rec["pickle"] = pmeta
+            findings.extend(pfindings)
+            with path.open("rb") as tf:
+                is_tz, tz_err = _check_trailing_zip(tf, size=size)
+            if tz_err:
+                rec.setdefault("pickle", {})["trailing_zip_error"] = tz_err
+            if is_tz:
+                zmeta, zfindings = scan_zip_archive(path)
+                rec["zip"] = zmeta
+                findings.extend(zfindings)
+                if ext == ".keras":
+                    _, kfindings = scan_keras_file(path)
+                    findings.extend(f for f in kfindings if f.rule_id.startswith("PS-KRS-"))
+            _relocate(findings, path.name, rel)
+            return rec, templates, inferred_base, findings
+        if pmeta.get("io_error"):
+            rec["pickle"] = {"io_error": pmeta["io_error"]}
 
     if ext == ".gguf" or head.startswith(b"GGUF"):   # Ollama stores GGUFs as sha256-<hex> blobs
         rec["format"] = "gguf"
@@ -276,10 +382,68 @@ def _scan_local_file(
         if hash_weights or size <= 50 * 1024 * 1024:
             rec["sha256"] = sha256_file(path)
     elif ext in PICKLE_EXTS:
+        # Always run pickle inspection FIRST so pickle/SafeTensors polyglots cannot evade PS-PKL-001.
         pmeta, pfindings = scan_pickle_file(path)
-        rec["format"] = "binary_data" if pmeta.get("format") == "binary_data" else "pickle"
-        rec["pickle"] = pmeta
-        findings.extend(pfindings)
+        unconfirmed_pickle = (
+            pmeta.get("format") == "binary_data"
+            or (
+                pmeta.get("container") not in ("pytorch_zip", "7z_evasion")
+                and (
+                    pmeta.get("container") == "compressed"
+                    or not _confirmed_pickle_trace(pmeta, pfindings, allow_bare_global=True)
+                    or _is_trivial_pure_data_pickle(pmeta, pfindings)
+                )
+            )
+        )
+        if unconfirmed_pickle and sniff_safetensors_file(path, size=size):
+            rec["format"] = "safetensors"
+            if pmeta.get("io_error") or pmeta.get("trailing_zip_error"):
+                rec["pickle"] = {k: pmeta[k] for k in ("io_error", "trailing_zip_error") if k in pmeta}
+            findings.append(
+                Finding(
+                    rule_id="PS-FMT-003",
+                    category="extension_mismatch_safetensors",
+                    severity="HIGH",
+                    confidence="HIGH",
+                    title="SafeTensors payload disguised under non-.safetensors extension",
+                    location=rel,
+                    detail=f"File `{rel}` contains a valid SafeTensors header despite extension `{ext or '(none)'}`; extension mismatches bypass filename-based model scanners.",
+                    evidence=f"head_hex={head[:16].hex()}",
+                    remediation="Treat it as SafeTensors and verify against the upstream SHA-256; do not rely on extension allowlists.",
+                    mitre_atlas="AML.T0010",
+                    owasp_llm="LLM04:2025 Supply Chain",
+                )
+            )
+            smeta, sfindings = scan_safetensors_file(path)
+            rec["safetensors"] = smeta
+            findings.extend(sfindings)
+        else:
+            rec["format"] = "binary_data" if pmeta.get("format") == "binary_data" else "pickle"
+            rec["pickle"] = pmeta
+            findings.extend(pfindings)
+        if hash_weights or size <= 50 * 1024 * 1024:
+            rec["sha256"] = sha256_file(path)
+    elif sniff_safetensors_file(path, size=size):
+        rec["format"] = "safetensors"
+        if not (ext == "" and _is_content_hash_blob_name(low)):
+            findings.append(
+                Finding(
+                    rule_id="PS-FMT-003",
+                    category="extension_mismatch_safetensors",
+                    severity="HIGH",
+                    confidence="HIGH",
+                    title="SafeTensors payload disguised under non-.safetensors extension",
+                    location=rel,
+                    detail=f"File `{rel}` contains a valid SafeTensors header despite extension `{ext or '(none)'}`; extension mismatches bypass filename-based model scanners.",
+                    evidence=f"head_hex={head[:16].hex()}",
+                    remediation="Treat it as SafeTensors and verify against the upstream SHA-256; do not rely on extension allowlists.",
+                    mitre_atlas="AML.T0010",
+                    owasp_llm="LLM04:2025 Supply Chain",
+                )
+            )
+        smeta, sfindings = scan_safetensors_file(path)
+        rec["safetensors"] = smeta
+        findings.extend(sfindings)
         if hash_weights or size <= 50 * 1024 * 1024:
             rec["sha256"] = sha256_file(path)
     elif ext in KERAS_EXTS:
@@ -294,9 +458,54 @@ def _scan_local_file(
         findings.extend(ofindings)
     elif ext == ".npy":
         rec["format"] = "pickle"
-        nmeta, nfindings = scan_npy_file(path)
-        rec["npy"] = nmeta
-        findings.extend(nfindings)
+        if not head.startswith(b"\x93NUMPY"):
+            with path.open("rb") as pf:
+                pmeta, pfindings = scan_pickle_bytes(pf, rel, total_size=size)
+            if _has_explicit_pickle_header(head) or _confirmed_pickle_trace(pmeta, pfindings):
+                rec["format"] = "disguised_pickle"
+                rec["pickle"] = pmeta
+                findings.append(
+                    Finding(
+                        rule_id="PS-FMT-001",
+                        category="extension_mismatch_pickle",
+                        severity="HIGH",
+                        confidence="HIGH",
+                        title="Python Pickle payload disguised under `.npy` extension (CVE-2025-10155 pattern)",
+                        location=rel,
+                        detail=f"File `{rel}` contains Python pickle opcodes instead of a NumPy header.",
+                        evidence=f"head_hex={head[:12].hex()}",
+                        remediation="Do not load with numpy.load(..., allow_pickle=True); quarantine this artifact.",
+                        mitre_atlas="AML.T0010",
+                        owasp_llm="LLM04:2025 Supply Chain",
+                    )
+                )
+                findings.extend(pfindings)
+        else:
+            nmeta, nfindings = scan_npy_file(path)
+            rec["npy"] = nmeta
+            findings.extend(nfindings)
+        with path.open("rb") as tf:
+            is_tz, tz_err = _check_trailing_zip(tf, size=size)
+        if tz_err:
+            rec.setdefault("pickle", {})["trailing_zip_error"] = tz_err
+        if is_tz:
+            findings.append(
+                Finding(
+                    rule_id="PS-ZIP-006",
+                    category="zip_pickle_polyglot",
+                    severity="HIGH",
+                    confidence="HIGH",
+                    title="Prepended data / ZIP polyglot archive detected (scanner-confusion attack)",
+                    location=rel,
+                    detail=f"File `{rel}` is a `.npy` file followed by a valid ZIP archive EOCD.",
+                    remediation="Quarantine this file; legitimate NumPy files are never ZIP polyglots.",
+                    mitre_atlas="AML.T0010",
+                    owasp_llm="LLM04:2025 Supply Chain",
+                )
+            )
+            zmeta, zfindings = scan_zip_archive(path)
+            rec["zip"] = zmeta
+            findings.extend(zfindings)
     elif ext in (".zip", ".npz"):
         rec["format"] = "zip"
         zmeta, zfindings = scan_zip_archive(path)
@@ -476,7 +685,7 @@ def _run_template_diff_if_available(
 
 
 def scan_local_target(
-    target_path: Path,
+    target_path: Path | str,
     *,
     base_ref: str | None = None,
     auto_base_diff: bool = True,
@@ -486,7 +695,7 @@ def scan_local_target(
     token: str | None = None,
 ) -> AssessmentReport:
     """Scan a local file or directory model package."""
-    p = target_path.resolve()
+    p = Path(target_path).resolve()
     if not p.exists():
         subj = SubjectInfo(target=str(target_path), identity_layer="model_artifact", artifact_format="missing")
         rep = AssessmentReport(subject=subj, errors=[f"Target path does not exist: {target_path}"])
@@ -577,6 +786,11 @@ def scan_local_target(
             other_files.append(rel)
         report.artifacts_scanned.append(rec)
         report.findings.extend(findings)
+        pmeta_rec = rec.get("pickle") or {}
+        if pmeta_rec.get("io_error"):
+            report.errors.append(f"Could not finish inspecting `{rel}`: {pmeta_rec['io_error']}")
+        if pmeta_rec.get("trailing_zip_error"):
+            report.errors.append(f"Could not inspect trailing ZIP in `{rel}`: {pmeta_rec['trailing_zip_error']}")
         if rec.get("sha256"):
             subject.artifact_hashes[rel] = rec["sha256"]
 
@@ -643,43 +857,54 @@ def scan_hf_target(
     max_ggufs: int = 8,
 ) -> AssessmentReport:
     """Inspect a Hugging Face repository or specific GGUF remotely without downloading weights."""
+    safe_target = _sanitize_target_display(target)
     parsed = parse_hf_target(target)
     if not parsed:
-        subj = SubjectInfo(target=target, identity_layer="model_package", artifact_format="invalid_hf_target")
-        return AssessmentReport(subject=subj, errors=[f"Could not parse Hugging Face target: {target}"])
+        subj = SubjectInfo(target=safe_target, identity_layer="model_package", artifact_format="invalid_hf_target")
+        return AssessmentReport(subject=subj, errors=[f"Could not parse Hugging Face target: {safe_target}"])
 
     repo_id, requested_rev, specific_file = parsed
     headers = get_hf_headers(token)
     try:
         repo = fetch_hf_repo_metadata(repo_id, revision=requested_rev, token=token)
     except Exception as exc:
+        msg = str(exc)
+        hint = ""
+        if "401" in msg or "403" in msg:
+            hint = " (If this model is private or gated, accept its license on Hugging Face and set your HF_TOKEN environment variable or pass --token.)"
+        elif "404" in msg:
+            hint = " (Check that the model URL is spelled correctly and public.)"
         subj = SubjectInfo(
-            target=target,
+            target=safe_target,
             identity_layer="model_package",
             artifact_format="hf_repo",
             repository=repo_id,
             revision=requested_rev,
         )
-        return AssessmentReport(subject=subj, errors=[f"Failed to query Hugging Face API for `{repo_id}`: {exc}"])
+        return AssessmentReport(subject=subj, errors=[f"Failed to query Hugging Face API for `{repo_id}`: {msg}{hint}"])
 
-    pin_cmd = (
-        f"hf download {repo.repo_id} {specific_file} --revision {repo.revision}"
-        if specific_file
-        else f"hf download {repo.repo_id} --revision {repo.revision}"
-    )
+    files_to_check = [f for f in repo.files if (not specific_file or f.path == specific_file)]
+    matched_prefix = False
+    if specific_file and not files_to_check:
+        prefix = specific_file.rstrip("/") + "/"
+        files_to_check = [f for f in repo.files if f.path.startswith(prefix)]
+        matched_prefix = bool(files_to_check)
+
+    subject_meta: dict[str, Any] = {
+        "private": repo.private,
+        "gated": repo.gated,
+        "base_models": repo.base_models,
+        "file_count": len(repo.files),
+    }
+    if matched_prefix and specific_file:
+        subject_meta["inspected_prefix"] = specific_file.strip("/") + "/"
     subject = SubjectInfo(
         target=f"hf://{repo.repo_id}@{repo.revision}",
-        identity_layer="model_artifact" if specific_file else "model_package",
-        artifact_format="gguf" if (specific_file and specific_file.lower().endswith(".gguf")) else "hf_repo",
+        identity_layer="model_artifact" if (specific_file and not matched_prefix) else "model_package",
+        artifact_format="gguf" if (specific_file and not matched_prefix and specific_file.lower().endswith(".gguf")) else "hf_repo",
         repository=repo.repo_id,
         revision=repo.revision,
-        metadata={
-            "private": repo.private,
-            "gated": repo.gated,
-            "base_models": repo.base_models,
-            "file_count": len(repo.files),
-            "pinned_download_cmd": pin_cmd,
-        },
+        metadata=subject_meta,
     )
     report = AssessmentReport(
         subject=subject,
@@ -695,10 +920,14 @@ def scan_hf_target(
         },
     )
 
-    files_to_check = [f for f in repo.files if (not specific_file or f.path == specific_file)]
     if specific_file and not files_to_check:
         report.errors.append(f"Requested file `{specific_file}` not found in `{repo.repo_id}@{repo.revision[:10]}`.")
         return report
+
+    if not _IMMUTABLE_SHA_RE.fullmatch(repo.revision or ""):
+        report.limitations.append(
+            "The Hub API did not return an immutable 40-character commit SHA; pinned download command was omitted."
+        )
 
     primary_template: tuple[str, str] | None = None
     inferred_base: str | None = repo.base_models[0] if repo.base_models else None
@@ -709,6 +938,117 @@ def scan_hf_target(
     not_remote: list[str] = []
     sniffed: list[str] = []
     unsniffed: list[str] = []
+
+    def _check_remote_pickle_prefix(
+        rfile: RemoteRangeFile, rf: Any, ext: str, expected_magic: bytes
+    ) -> bool:
+        """Trace leading pickle bytes on remote .npy/.npz/.zip/.keras files lacking `expected_magic`."""
+        rfile.seek(0)
+        sample = rfile.read(min(rf.size, SNIFF_SAMPLE_BYTES))
+        rfile.seek(0)
+        if sample.startswith(expected_magic):
+            return False
+        should_trace = (
+            ext in (".npy", ".npz")
+            or _has_explicit_pickle_header(sample)
+            or looks_like_pickle_magic(sample)
+        )
+        if not should_trace:
+            return False
+        pmeta, pfindings = scan_pickle_bytes(rfile, rf.path, total_size=rf.size)
+        if pmeta.get("io_error"):
+            report.errors.append(
+                f"Could not finish inspecting prefix of `{rf.path}` over HTTP Range: {pmeta['io_error']}"
+            )
+        rfile.seek(0)
+        is_st_collision = sniff_safetensors_stream(rfile, rf.size)
+        rfile.seek(0)
+        confirmed_prefix = (
+            _confirmed_pickle_trace(pmeta, pfindings, allow_bare_global=True)
+            and not _is_trivial_pure_data_pickle(pmeta, pfindings)
+            if is_st_collision
+            else (_has_explicit_pickle_header(sample) or _confirmed_pickle_trace(pmeta, pfindings))
+        )
+        if not confirmed_prefix:
+            return False
+        report.findings.append(
+            Finding(
+                rule_id="PS-FMT-001",
+                category="extension_mismatch_pickle",
+                severity="HIGH",
+                confidence="HIGH",
+                title=f"Python Pickle payload disguised under `{ext}` extension (CVE-2025-10155 pattern)",
+                location=rf.path,
+                detail=f"`{rf.path}` contains Python pickle opcodes despite extension `{ext}`.",
+                evidence=f"head_hex={sample[:12].hex()}",
+                remediation="Do not download or unpickle it; quarantine the repository.",
+                mitre_atlas="AML.T0010",
+                owasp_llm="LLM04:2025 Supply Chain",
+            )
+        )
+        report.findings.extend(pfindings)
+        report.coverage["pickle_serialization_surface"] = "executed (opcode trace over HTTP Range)"
+        return True
+
+    def _emit_remote_disguised_safetensors(
+        rf: Any, ext: str, rfile: RemoteRangeFile, *, emit_fmt003: bool = True
+    ) -> None:
+        rec_s = {"path": rf.path, "format": "safetensors", "size_bytes": rf.size, "lfs_sha256": rf.lfs_sha256}
+        report.artifacts_scanned.append(rec_s)
+        if emit_fmt003:
+            report.findings.append(
+                Finding(
+                    rule_id="PS-FMT-003",
+                    category="extension_mismatch_safetensors",
+                    severity="HIGH",
+                    confidence="HIGH",
+                    title="SafeTensors payload disguised under non-.safetensors extension",
+                    location=rf.path,
+                    detail=f"`{rf.path}` contains a valid SafeTensors header despite extension `{ext or '(none)'}`; extension mismatches bypass filename-based model scanners.",
+                    remediation="Treat it as SafeTensors and verify against the upstream SHA-256; do not rely on extension allowlists.",
+                    mitre_atlas="AML.T0010",
+                    owasp_llm="LLM04:2025 Supply Chain",
+                )
+            )
+        try:
+            rfile.seek(0)
+            smeta, sfindings = scan_safetensors_file(Path(rf.path), fileobj=rfile, size=rf.size, name=rf.path)
+            rec_s["safetensors"] = smeta
+            report.findings.extend(sfindings)
+            report.coverage["safetensors_bounds"] = "executed (header, offsets and tail over HTTP Range)"
+        except Exception as exc:
+            report.errors.append(f"Could not inspect `{rf.path}` over HTTP Range: {exc}")
+
+    def _scan_remote_trailing_zip(
+        rfile: RemoteRangeFile, rf: Any, *, is_pytorch_zip: bool = False
+    ) -> tuple[bool, bool, list[Finding]]:
+        """Check for and scan a trailing ZIP archive over HTTP Range without swallowing I/O errors."""
+        is_trailing_zip = False
+        zip_check_error = False
+        zfindings: list[Finding] = []
+        try:
+            if rf.size >= 22:
+                # Read the ZIP EOCD window directly so Range/budget OSErrors are never swallowed
+                # by stdlib zipfile.is_zipfile().
+                tail_start = max(0, rf.size - 65_558)
+                want = rf.size - tail_start
+                rfile.seek(tail_start)
+                tail_buf = rfile.read(want)
+                if len(tail_buf) < want:
+                    raise OSError(f"short read while reading trailing ZIP window ({len(tail_buf)}/{want} bytes)")
+                if b"PK\x05\x06" in tail_buf or b"PK\x06\x06" in tail_buf:
+                    rfile.seek(0)
+                    if zipfile.is_zipfile(rfile):
+                        is_trailing_zip = True
+                        rfile.seek(0)
+                        _, zfindings = scan_zip_archive(
+                            rf.path, is_pytorch_zip=is_pytorch_zip, fileobj=rfile, size=rf.size
+                        )
+        except Exception as exc:
+            zip_check_error = True
+            report.errors.append(f"Could not inspect trailing ZIP on `{rf.path}` over HTTP Range: {exc}")
+            not_remote.append(f"{rf.path} (trailing ZIP unchecked)")
+        return is_trailing_zip, zip_check_error, zfindings
 
     for rf in files_to_check:
         try:
@@ -764,7 +1104,12 @@ def scan_hf_target(
                 )
 
             # 3a. SafeTensors: header, offsets, gaps and tail over HTTP Range
-            elif ext == ".safetensors" and rf.size:
+            elif ext == ".safetensors":
+                if not rf.size or rf.size <= 0:
+                    report.artifacts_scanned.append({"path": rf.path, "format": "safetensors", "size_bytes": rf.size, "lfs_sha256": rf.lfs_sha256})
+                    report.errors.append(f"Could not inspect `{rf.path}`: the Hub did not report its size.")
+                    not_remote.append(f"{rf.path} (size unavailable)")
+                    continue
                 rec = {"path": rf.path, "format": "safetensors", "size_bytes": rf.size, "lfs_sha256": rf.lfs_sha256}
                 report.artifacts_scanned.append(rec)
                 rfile = RemoteRangeFile(hf_resolve_url(repo.repo_id, repo.revision, rf.path), rf.size, headers=headers)
@@ -779,47 +1124,138 @@ def scan_hf_target(
 
             # 3. Pickle-based files (PyTorch, joblib, NumPy): read only the bytes needed over HTTP Range
             elif ext in PICKLE_EXTS or ext in NUMPY_EXTS:
-                rec = {"path": rf.path, "format": "pickle", "size_bytes": rf.size, "lfs_sha256": rf.lfs_sha256}
-                report.artifacts_scanned.append(rec)
-                if not rf.size:
+                if not rf.size or rf.size <= 0:
+                    report.artifacts_scanned.append({"path": rf.path, "format": "pickle", "size_bytes": rf.size, "lfs_sha256": rf.lfs_sha256})
                     report.errors.append(f"Could not inspect `{rf.path}`: the Hub did not report its size.")
+                    not_remote.append(f"{rf.path} (size unavailable)")
                     continue
                 rfile = RemoteRangeFile(hf_resolve_url(repo.repo_id, repo.revision, rf.path), rf.size, headers=headers)
                 try:
                     if ext == ".npy":
-                        pfindings = _scan_npy_stream(rfile, rf.path, rf.size)
+                        if _check_remote_pickle_prefix(rfile, rf, ext, b"\x93NUMPY"):
+                            report.artifacts_scanned.append(
+                                {"path": rf.path, "format": "pickle", "size_bytes": rf.size, "lfs_sha256": rf.lfs_sha256}
+                            )
+                        else:
+                            rfile.seek(0)
+                            npy_head = rfile.read(min(rf.size, 10))
+                            rfile.seek(0)
+                            if npy_head.startswith(b"\x93NUMPY"):
+                                report.artifacts_scanned.append(
+                                    {"path": rf.path, "format": "pickle", "size_bytes": rf.size, "lfs_sha256": rf.lfs_sha256}
+                                )
+                                npy_io_errors: list[str] = []
+                                report.findings.extend(_scan_npy_stream(rfile, rf.path, rf.size, io_errors=npy_io_errors))
+                                for io_err in npy_io_errors:
+                                    report.errors.append(
+                                        f"Could not finish inspecting `{rf.path}` over HTTP Range: {io_err}"
+                                    )
+                                report.coverage["pickle_serialization_surface"] = "executed (opcode trace over HTTP Range)"
+                            elif sniff_safetensors_stream(rfile, rf.size):
+                                _emit_remote_disguised_safetensors(rf, ext, rfile)
+                            else:
+                                report.artifacts_scanned.append(
+                                    {"path": rf.path, "format": "pickle", "size_bytes": rf.size, "lfs_sha256": rf.lfs_sha256}
+                                )
+                                report.coverage["pickle_serialization_surface"] = "executed (opcode trace over HTTP Range)"
+                        is_tz, _tz_err, tz_findings = _scan_remote_trailing_zip(rfile, rf)
+                        if is_tz:
+                            report.findings.append(
+                                Finding(
+                                    rule_id="PS-ZIP-006",
+                                    category="zip_pickle_polyglot",
+                                    severity="HIGH",
+                                    confidence="HIGH",
+                                    title="Prepended data / ZIP polyglot archive detected (scanner-confusion attack)",
+                                    location=rf.path,
+                                    detail=f"`{rf.path}` is a `.npy` file followed by a valid ZIP archive EOCD.",
+                                    remediation="Quarantine this file; legitimate NumPy files are never ZIP polyglots.",
+                                    mitre_atlas="AML.T0010",
+                                    owasp_llm="LLM04:2025 Supply Chain",
+                                )
+                            )
+                            report.findings.extend(tz_findings)
                     elif ext == ".npz":
+                        rec = {"path": rf.path, "format": "pickle", "size_bytes": rf.size, "lfs_sha256": rf.lfs_sha256}
+                        report.artifacts_scanned.append(rec)
+                        _check_remote_pickle_prefix(rfile, rf, ext, b"PK\x03\x04")
                         _, pfindings = scan_zip_archive(rf.path, fileobj=rfile, size=rf.size)
-                    else:
-                        pmeta, pfindings = scan_pickle_file(Path(rf.path), fileobj=rfile, size=rf.size, name=rf.path)
-                        if pmeta.get("format") == "binary_data":
-                            rec["format"] = "binary_data"
-                    report.findings.extend(pfindings)
-                    if rec["format"] == "pickle":
+                        report.findings.extend(pfindings)
                         report.coverage["pickle_serialization_surface"] = "executed (opcode trace over HTTP Range)"
+                    else:
+                        # Run pickle inspection FIRST so pickle/SafeTensors polyglots cannot bypass PS-PKL-001.
+                        pmeta, pfindings = scan_pickle_file(Path(rf.path), fileobj=rfile, size=rf.size, name=rf.path)
+                        if pmeta.get("trailing_zip_error"):
+                            report.errors.append(
+                                f"Could not inspect trailing ZIP on `{rf.path}` over HTTP Range: {pmeta['trailing_zip_error']}"
+                            )
+                            not_remote.append(f"{rf.path} (trailing ZIP unchecked)")
+                        if pmeta.get("io_error"):
+                            report.errors.append(
+                                f"Could not finish inspecting `{rf.path}` over HTTP Range: {pmeta['io_error']}"
+                            )
+                        unconfirmed_pickle = (
+                            pmeta.get("format") == "binary_data"
+                            or (
+                                pmeta.get("container") not in ("pytorch_zip", "7z_evasion")
+                                and (
+                                    pmeta.get("container") == "compressed"
+                                    or not _confirmed_pickle_trace(pmeta, pfindings, allow_bare_global=True)
+                                    or _is_trivial_pure_data_pickle(pmeta, pfindings)
+                                )
+                            )
+                        )
+                        if unconfirmed_pickle and sniff_safetensors_stream(rfile, rf.size):
+                            _emit_remote_disguised_safetensors(rf, ext, rfile)
+                        else:
+                            rec = {
+                                "path": rf.path,
+                                "format": "binary_data" if pmeta.get("format") == "binary_data" else "pickle",
+                                "size_bytes": rf.size,
+                                "lfs_sha256": rf.lfs_sha256,
+                            }
+                            report.artifacts_scanned.append(rec)
+                            report.findings.extend(pfindings)
+                            if rec["format"] == "pickle":
+                                report.coverage["pickle_serialization_surface"] = "executed (opcode trace over HTTP Range)"
                 except Exception as exc:
                     report.errors.append(f"Could not inspect pickle file `{rf.path}` over HTTP Range: {exc}")
-                total_remote_bytes += rfile.bytes_fetched
+                finally:
+                    total_remote_bytes += rfile.bytes_fetched
 
             # 3c. Archives (Keras .keras, zip): central directory, Lambda layers and pickled members over HTTP Range
-            elif ext == ".keras" and rf.size:
+            elif ext == ".keras":
+                if not rf.size or rf.size <= 0:
+                    report.artifacts_scanned.append({"path": rf.path, "format": "keras", "size_bytes": rf.size})
+                    report.errors.append(f"Could not inspect `{rf.path}`: the Hub did not report its size.")
+                    not_remote.append(f"{rf.path} (size unavailable)")
+                    continue
                 report.artifacts_scanned.append({"path": rf.path, "format": "keras", "size_bytes": rf.size})
                 rfile = RemoteRangeFile(hf_resolve_url(repo.repo_id, repo.revision, rf.path), rf.size, headers=headers)
                 try:
+                    _check_remote_pickle_prefix(rfile, rf, ext, b"PK\x03\x04")
                     _, kfindings = scan_keras_file(Path(rf.path), fileobj=rfile, size=rf.size, name=rf.path)
                     report.findings.extend(kfindings)
                 except Exception as exc:
                     report.errors.append(f"Could not inspect Keras archive `{rf.path}` over HTTP Range: {exc}")
-                total_remote_bytes += rfile.bytes_fetched
-            elif ext == ".zip" and rf.size:
+                finally:
+                    total_remote_bytes += rfile.bytes_fetched
+            elif ext == ".zip":
+                if not rf.size or rf.size <= 0:
+                    report.artifacts_scanned.append({"path": rf.path, "format": "zip", "size_bytes": rf.size})
+                    report.errors.append(f"Could not inspect `{rf.path}`: the Hub did not report its size.")
+                    not_remote.append(f"{rf.path} (size unavailable)")
+                    continue
                 report.artifacts_scanned.append({"path": rf.path, "format": "zip", "size_bytes": rf.size})
                 rfile = RemoteRangeFile(hf_resolve_url(repo.repo_id, repo.revision, rf.path), rf.size, headers=headers)
                 try:
+                    _check_remote_pickle_prefix(rfile, rf, ext, b"PK\x03\x04")
                     _, zfindings = scan_zip_archive(rf.path, fileobj=rfile, size=rf.size)
                     report.findings.extend(zfindings)
                 except Exception as exc:
                     report.errors.append(f"Could not inspect archive `{rf.path}` over HTTP Range: {exc}")
-                total_remote_bytes += rfile.bytes_fetched
+                finally:
+                    total_remote_bytes += rfile.bytes_fetched
             elif ext in (".h5", ".hdf5") and rf.size:
                 report.artifacts_scanned.append({"path": rf.path, "format": ext.lstrip("."), "size_bytes": rf.size})
                 rfile = RemoteRangeFile(
@@ -856,7 +1292,8 @@ def scan_hf_target(
                 total_remote_bytes += rfile.bytes_fetched
             elif ext in (".h5", ".hdf5", ".onnx"):
                 report.artifacts_scanned.append({"path": rf.path, "format": ext.lstrip("."), "size_bytes": rf.size})
-                not_remote.append(rf.path)
+                report.errors.append(f"Could not inspect `{rf.path}`: the Hub did not report its size.")
+                not_remote.append(f"{rf.path} (size unavailable)")
             elif (
                 low.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz"))
                 or ext in (".gz", ".bz2", ".xz", ".zst", ".7z", ".rar")
@@ -890,14 +1327,38 @@ def scan_hf_target(
                 or ext == ".json" and Path(low).name not in REMOTE_JSON_DATA_FILES and (rf.size or 0) <= 2 * 1024 * 1024
             ):
                 try:
-                    text = fetch_hf_text_file(repo.repo_id, repo.revision, rf.path, token=token, max_bytes=MAX_TEXT_READ_BYTES)
+                    text = fetch_hf_text_file(
+                        repo.repo_id,
+                        repo.revision,
+                        rf.path,
+                        token=token,
+                        max_bytes=MAX_TEXT_READ_BYTES,
+                        expected_size=rf.size,
+                    )
                 except Exception as exc:
                     report.errors.append(f"Could not fetch `{rf.path}`: {exc}")
+                    not_remote.append(f"{rf.path} (incomplete read)")
                     continue
                 if text is None:
                     report.errors.append(f"Could not fetch `{rf.path}` (not found at this revision).")
                     continue
                 total_remote_bytes += len(text.encode("utf-8"))
+                # SafeTensors starts with an 8-byte little-endian uint64 length containing NUL bytes;
+                # only probe text/JSON files when NULs appear in the first 8 bytes (zero overhead otherwise).
+                if rf.size and rf.size >= 9 and "\x00" in text[:8]:
+                    # Use default 256 KiB block size so full SafeTensors validation never issues 64-byte Range floods.
+                    sfile = RemoteRangeFile(hf_resolve_url(repo.repo_id, repo.revision, rf.path), rf.size, headers=headers)
+                    is_st = False
+                    try:
+                        if sniff_safetensors_stream(sfile, rf.size):
+                            is_st = True
+                            _emit_remote_disguised_safetensors(rf, ext, sfile)
+                    except Exception as exc:
+                        report.errors.append(f"Could not sniff `{rf.path}` over HTTP Range: {exc}")
+                    finally:
+                        total_remote_bytes += sfile.bytes_fetched
+                    if is_st:
+                        continue
                 templates, tfindings = _scan_text_companion(text, rf.path, Path(rf.path).name)
                 report.findings.extend(tfindings)
                 if rf.size is not None and rf.size > MAX_TEXT_READ_BYTES:
@@ -915,14 +1376,16 @@ def scan_hf_target(
                     unsniffed.append(rf.path)
                     continue
                 sniffed.append(rf.path)
-                rfile = RemoteRangeFile(hf_resolve_url(repo.repo_id, repo.revision, rf.path), rf.size, headers=headers, block=64)
+                rfile_head = RemoteRangeFile(hf_resolve_url(repo.repo_id, repo.revision, rf.path), rf.size, headers=headers, block=64)
                 try:
-                    head = rfile.read(16)
+                    head = rfile_head.read(16)
                 except Exception as exc:
                     report.errors.append(f"Could not read the start of `{rf.path}`: {exc}")
                     continue
-                total_remote_bytes += rfile.bytes_fetched
+                finally:
+                    total_remote_bytes += rfile_head.bytes_fetched
                 kind = next((label for sig, label in EXEC_MAGIC if head.startswith(sig)), None)
+                comp_kind = next((label for sig, label in COMPRESSED_MAGIC if head.startswith(sig)), None)
                 if head.startswith(b"GGUF"):
                     gres, gfindings = scan_remote_gguf(
                         hf_resolve_url(repo.repo_id, repo.revision, rf.path), rf.path, expected_size=rf.size, headers=headers
@@ -949,55 +1412,109 @@ def scan_hf_target(
                             owasp_llm="LLM04:2025 Supply Chain",
                         )
                     )
-                elif looks_like_pickle_magic(head):
-                    pfile = RemoteRangeFile(hf_resolve_url(repo.repo_id, repo.revision, rf.path), rf.size, headers=headers)
-                    pmeta, pfindings = scan_pickle_bytes(pfile, rf.path, total_size=rf.size)
-                    total_remote_bytes += pfile.bytes_fetched
-                    report.artifacts_scanned.append({"path": rf.path, "format": "disguised_pickle", "size_bytes": rf.size, "pickle": pmeta})
-                    pure_data = not pfindings and not pmeta.get("imports") and not pmeta.get("broken_stream")
+                elif comp_kind:
+                    report.artifacts_scanned.append({"path": rf.path, "format": "compressed_archive", "size_bytes": rf.size})
+                    not_remote.append(rf.path)
                     report.findings.append(
                         Finding(
-                            rule_id="PS-FMT-001",
-                            category="extension_mismatch_pickle",
-                            severity="LOW" if pure_data else "HIGH",
+                            rule_id="PS-ARC-001",
+                            category="uninspected_compressed_archive",
+                            severity="MEDIUM" if comp_kind in ("7-Zip", "RAR") else "LOW",
                             confidence="HIGH",
-                            title=(
-                                f"Unlabeled Python pickle (pure data only, zero imports) under `{ext or '(none)'}`"
-                                if pure_data
-                                else f"Python pickle hidden under extension `{ext or '(none)'}`"
-                            ),
+                            title=f"Compressed archive ({comp_kind}) under `{ext or '(none)'}` was not inspected remotely",
                             location=rf.path,
-                            detail=(
-                                f"`{rf.path}` is a Python pickle (e.g. ModelScope `.msc` cache) containing only plain data and zero callable imports."
-                                if pure_data
-                                else f"`{rf.path}` starts with pickle magic bytes despite its name."
-                            ),
+                            detail=f"`{rf.path}` starts with {comp_kind} compression magic bytes; its contents were not unpacked or checked remotely.",
                             evidence=f"head_hex={head[:8].hex()}",
-                            remediation="Informational if expected metadata; never unpickle untrusted files." if pure_data else "Do not download or unpickle it; quarantine the repository.",
-                            mitre_atlas="AML.T0010",
+                            remediation="Download into an isolated directory, unpack safely, and scan locally.",
                             owasp_llm="LLM04:2025 Supply Chain",
                         )
                     )
-                    report.findings.extend(pfindings)
-                else:
-                    comp_kind = next((label for sig, label in COMPRESSED_MAGIC if head.startswith(sig)), None)
-                    if comp_kind:
-                        report.artifacts_scanned.append({"path": rf.path, "format": "compressed_archive", "size_bytes": rf.size})
-                        not_remote.append(rf.path)
-                        report.findings.append(
-                            Finding(
-                                rule_id="PS-ARC-001",
-                                category="uninspected_compressed_archive",
-                                severity="MEDIUM" if comp_kind in ("7-Zip", "RAR") else "LOW",
-                                confidence="HIGH",
-                                title=f"Compressed archive ({comp_kind}) under `{ext or '(none)'}` was not inspected remotely",
-                                location=rf.path,
-                                detail=f"`{rf.path}` starts with {comp_kind} compression magic bytes; its contents were not unpacked or checked remotely.",
-                                evidence=f"head_hex={head[:8].hex()}",
-                                remediation="Download into an isolated directory, unpack safely, and scan locally.",
-                                owasp_llm="LLM04:2025 Supply Chain",
+                elif head.startswith(b"PK\x03\x04"):
+                    rfile = RemoteRangeFile(hf_resolve_url(repo.repo_id, repo.revision, rf.path), rf.size, headers=headers)
+                    try:
+                        zmeta, zfindings = scan_zip_archive(rf.path, fileobj=rfile, size=rf.size)
+                        report.artifacts_scanned.append({"path": rf.path, "format": "zip", "size_bytes": rf.size, "zip": zmeta})
+                        report.findings.extend(zfindings)
+                    finally:
+                        total_remote_bytes += rfile.bytes_fetched
+                elif head.startswith(b"\x93NUMPY"):
+                    rfile = RemoteRangeFile(hf_resolve_url(repo.repo_id, repo.revision, rf.path), rf.size, headers=headers)
+                    try:
+                        npy_io_errors = []
+                        nfindings = _scan_npy_stream(rfile, rf.path, rf.size, io_errors=npy_io_errors)
+                        for io_err in npy_io_errors:
+                            report.errors.append(
+                                f"Could not finish inspecting `{rf.path}` over HTTP Range: {io_err}"
                             )
-                        )
+                        report.artifacts_scanned.append({"path": rf.path, "format": "pickle", "size_bytes": rf.size})
+                        report.findings.extend(nfindings)
+                    finally:
+                        total_remote_bytes += rfile.bytes_fetched
+                else:
+                    # Use default 256 KiB block size for full pickle/SafeTensors inspection (avoids 64-byte Range floods).
+                    rfile = RemoteRangeFile(hf_resolve_url(repo.repo_id, repo.revision, rf.path), rf.size, headers=headers)
+                    try:
+                        sample = rfile.read(min(rf.size, SNIFF_SAMPLE_BYTES))
+                        matched_pickle = False
+                        if looks_like_pickle_magic(sample) or _is_truncated_pickle_literal(sample):
+                            rfile.seek(0)
+                            pmeta, pfindings = scan_pickle_bytes(rfile, rf.path, total_size=rf.size)
+                            if pmeta.get("io_error"):
+                                report.errors.append(
+                                    f"Could not finish inspecting `{rf.path}` over HTTP Range: {pmeta['io_error']}"
+                                )
+                            rfile.seek(0)
+                            is_st_collision = sniff_safetensors_stream(rfile, rf.size)
+                            confirmed_remote = (
+                                _confirmed_pickle_trace(pmeta, pfindings, allow_bare_global=True)
+                                and not _is_trivial_pure_data_pickle(pmeta, pfindings)
+                                if is_st_collision
+                                else (_has_explicit_pickle_header(sample) or _confirmed_pickle_trace(pmeta, pfindings))
+                            )
+                            if confirmed_remote:
+                                matched_pickle = True
+                                is_trailing_zip, zip_check_error, zfindings = _scan_remote_trailing_zip(rfile, rf)
+                                report.artifacts_scanned.append({"path": rf.path, "format": "disguised_pickle", "size_bytes": rf.size, "pickle": pmeta})
+                                pure_data = (
+                                    not pfindings
+                                    and not pmeta.get("imports")
+                                    and not pmeta.get("broken_stream")
+                                    and not pmeta.get("io_error")
+                                    and not is_trailing_zip
+                                    and not zip_check_error
+                                )
+                                report.findings.append(
+                                    Finding(
+                                        rule_id="PS-FMT-001",
+                                        category="extension_mismatch_pickle",
+                                        severity="LOW" if pure_data else "HIGH",
+                                        confidence="HIGH",
+                                        title=(
+                                            f"Unlabeled Python pickle (pure data only, zero imports) under `{ext or '(none)'}`"
+                                            if pure_data
+                                            else f"Python pickle hidden under extension `{ext or '(none)'}`"
+                                        ),
+                                        location=rf.path,
+                                        detail=(
+                                            f"`{rf.path}` is a Python pickle (e.g. ModelScope `.msc` cache) containing only plain data and zero callable imports."
+                                            if pure_data
+                                            else f"`{rf.path}` starts with pickle framing bytes despite its name."
+                                        ),
+                                        evidence=f"head_hex={sample[:12].hex()}",
+                                        remediation="Informational if expected metadata; never unpickle untrusted files." if pure_data else "Do not download or unpickle it; quarantine the repository.",
+                                        mitre_atlas="AML.T0010",
+                                        owasp_llm="LLM04:2025 Supply Chain",
+                                    )
+                                )
+                                report.findings.extend(pfindings)
+                                report.findings.extend(zfindings)
+                        if not matched_pickle:
+                            rfile.seek(0)
+                            if sniff_safetensors_stream(rfile, rf.size):
+                                emit_fmt003 = not (ext == "" and _is_content_hash_blob_name(Path(low).name))
+                                _emit_remote_disguised_safetensors(rf, ext, rfile, emit_fmt003=emit_fmt003)
+                    finally:
+                        total_remote_bytes += rfile.bytes_fetched
         except Exception as exc:  # one unreadable or malformed file must not end the whole remote scan
             report.errors.append(f"Could not inspect `{rf.path}`: {type(exc).__name__}: {exc}")
 
@@ -1028,8 +1545,7 @@ def scan_hf_target(
             f"(hf://{repo.repo_id}/<file>.gguf) or pass --all-ggufs (or --max-ggufs {total_ggufs_in_repo}).",
         )
         report.coverage["gguf_files_inspected"] = f"{ggufs_scanned} of {total_ggufs_in_repo}"
-    if not specific_file and (ggufs_skipped > 0 or not_remote or unsniffed):
-        subject.metadata.pop("pinned_download_cmd", None)
+    if ggufs_skipped > 0 or not_remote or unsniffed:
         subject.metadata["partial_remote_scope"] = True
 
     _check_cross_quant_template_consistency(report)
@@ -1044,6 +1560,15 @@ def scan_hf_target(
         allow_network=True,
         token=token,
     )
+    if not report.errors and not subject.metadata.get("partial_remote_scope"):
+        pin_cmd = _format_pinned_download_cmd(
+            repo.repo_id,
+            repo.revision,
+            specific_file,
+            matched_prefix=matched_prefix,
+        )
+        if pin_cmd is not None:
+            subject.metadata["pinned_download_cmd"] = pin_cmd
     return report
 
 
@@ -1071,27 +1596,40 @@ def scan_target(
             token=token,
         )
 
-    if parse_hf_target(target):
+    raw_target = target.strip()
+    if parse_hf_target(raw_target):
+        safe_target = _sanitize_target_display(raw_target)
         if not allow_network:
-            subj = SubjectInfo(target=target, identity_layer="model_package", artifact_format="hf_repo")
+            subj = SubjectInfo(target=safe_target, identity_layer="model_package", artifact_format="hf_repo")
             return AssessmentReport(
                 subject=subj,
                 errors=["Remote Hugging Face scan requested, but --no-network was set."],
             )
         report = scan_hf_target(
-            target,
+            raw_target,
             base_ref=base_ref,
             auto_base_diff=auto_base_diff,
             token=token,
             max_ggufs=max_ggufs,
         )
-        if not target.lower().startswith(("hf://", "https://", "http://")):
+        if not raw_target.lower().startswith(("hf://", "https://", "http://")):
             report.limitations.insert(
                 0,
-                f"`{target}` is not a local path, so it was scanned as the Hugging Face repo hf://{target}. "
+                f"`{safe_target}` is not a local path, so it was scanned as the Hugging Face repo hf://{safe_target}. "
                 "If you meant a local folder, check the path.",
             )
         return report
+
+    if raw_target.lower().startswith(("http://", "https://", "hf://")):
+        safe_target = _sanitize_target_display(raw_target)
+        subj = SubjectInfo(target=safe_target, identity_layer="model_package", artifact_format="invalid_hf_target")
+        return AssessmentReport(
+            subject=subj,
+            errors=[
+                f"Could not parse Hugging Face URL: {safe_target} "
+                "(expected https://huggingface.co/<owner>/<repo> or hf://<owner>/<repo>)."
+            ],
+        )
 
     return scan_local_target(
         local_candidate,

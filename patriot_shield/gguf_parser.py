@@ -7,6 +7,7 @@ without ever loading tensor weights into RAM/VRAM.
 
 from __future__ import annotations
 
+import bisect
 from dataclasses import dataclass, field
 import hashlib
 import io
@@ -26,11 +27,19 @@ GGUF_MAGIC = b"GGUF"
 MAX_KV_COUNT = 100_000
 MAX_TENSOR_COUNT = 500_000
 MAX_STRING_BYTES = 16 * 1024 * 1024
+MAX_TENSOR_NAME_BYTES = 16 * 1024 * 1024    # aggregate retained tensor-name budget (prevents 4096-byte name floods)
+MAX_KV_KEY_BYTES = 4 * 1024 * 1024          # aggregate retained metadata-key budget
+MAX_DUP_LIST = 32                           # cap duplicate-name evidence lists so floods stay bounded
 MAX_ARRAY_LEN = 2_000_000
 MAX_ARRAY_DEPTH = 4
 MAX_TOTAL_SKIPPED_ELEMENTS = 5_000_000
 MAX_OTHER_STRING_BYTES = 4 * 1024 * 1024
 DEFAULT_MAX_REMOTE_HEADER = 64 * 1024 * 1024  # 64 MiB hard safety cap (stops early at actual header end)
+MAX_REMOTE_PADDING_REGIONS = 64               # cap sequential HTTP Range requests for padding gaps
+REMOTE_PADDING_COALESCE_THRESHOLD = 16        # coalesce nearby gaps only when count exceeds this threshold
+REMOTE_PADDING_COALESCE_GAP = 64 * 1024       # merge consecutive padding gaps separated by <= 64 KiB
+REMOTE_PADDING_COALESCE_SPAN = 256 * 1024     # cap merged HTTP Range window span at 256 KiB
+MAX_PADDING_FINDINGS = 16                     # cap emitted PS-GGUF-010 findings per file
 
 SCALAR_FORMATS: dict[int, str] = {
     0: "<B",   # UINT8
@@ -80,6 +89,11 @@ GGML_TYPES: dict[int, tuple[str, int, int]] = {
     34: ("TQ1_0", 256, 54),
     35: ("TQ2_0", 256, 66),
     39: ("MXFP4", 32, 17),
+    40: ("NVFP4", 64, 36),
+    41: ("Q1_0", 128, 18),
+    42: ("Q2_0", 64, 18),
+    43: ("F8_E4M3", 1, 1),
+    143: ("PTQ1_0", 128, 28),
 }
 
 # Metadata keys whose full values we retain in the report summary
@@ -111,6 +125,8 @@ MAGIC_SIGNATURES: tuple[tuple[bytes, str], ...] = (
     (b"\xfe\xed\xfa\xcf", "Mach-O 64-bit executable"),
     (b"\xcf\xfa\xed\xfe", "Mach-O 64-bit little-endian executable"),
     (b"\xca\xfe\xba\xbe", "Mach-O universal / Java class"),
+    (b"#!/bin/", "Unix script shebang (#!/bin/)"),
+    (b"#!/usr/bin/", "Unix script shebang (#!/usr/bin/)"),
     (b"#!", "Unix script shebang (#!)"),
     (b"\x1f\x8b", "GZIP compressed payload"),
     (b"7z\xbc\xaf\x27\x1c", "7-Zip archive"),
@@ -118,15 +134,170 @@ MAGIC_SIGNATURES: tuple[tuple[bytes, str], ...] = (
 )
 
 
-def find_magic(data: bytes) -> str | None:
-    """Executable/archive signature at the start of `data`, or a 4+ byte one in its first 256 bytes.
+def find_magic(data: bytes, *, window: int = 256) -> str | None:
+    """Executable/archive signature at the start of `data`, or a 4+ byte one in its first `window` bytes.
 
     Short signatures (MZ, #!, gzip) are only trusted at the start: anywhere in random data they occur by chance.
     """
+    head = data[:window]
     for sig, label in MAGIC_SIGNATURES:
-        if data.startswith(sig) or (len(sig) >= 4 and sig in data[:256]):
+        if data.startswith(sig) or (len(sig) >= 4 and sig in head):
             return label
     return None
+
+
+def _corroborated_unknown_tail_magic_at(
+    data: bytes, *, window: int = 256, allow_short_at_zero: bool = True
+) -> tuple[str, int] | None:
+    """Structurally corroborated executable/archive signature check returning (label, relative_offset).
+
+    Drops bare 2-byte GZIP hits and validates ELF/ZIP/7z/RAR/Mach-O/shebang/PE headers so random
+    or sparse unknown-type weights do not trigger CRITICAL false positives.
+    """
+    n = len(data)
+    if n < 2:
+        return None
+    limit = min(n, window)
+
+    if allow_short_at_zero and data.startswith(b"MZ"):
+        if b"This program" in data[:128]:
+            return "Windows PE/COFF executable (MZ)", 0
+        if n >= 18 and all(b == 0x90 or 32 <= b < 127 for b in data[2:18]):
+            return "Windows PE/COFF executable (MZ)", 0
+    # PE/COFF: validate MZ + relative e_lfanew -> PE\0\0 anywhere inside the bounded window.
+    pos = 0
+    while pos < limit:
+        hit = data.find(b"MZ", pos, limit)
+        if hit == -1:
+            break
+        if hit + 64 <= n:
+            (e_lfanew,) = struct.unpack("<I", data[hit + 60 : hit + 64])
+            if 64 <= e_lfanew <= n - hit - 4 and data[hit + e_lfanew : hit + e_lfanew + 4] == b"PE\x00\x00":
+                return "Windows PE/COFF executable (MZ)", hit
+        pos = hit + 1
+    if allow_short_at_zero and data.startswith(b"#!"):
+        nl = data.find(b"\n", 0, 128)
+        line = data[:nl] if nl != -1 else data[:128]
+        after_bang = line[2:].lstrip(b" \t")
+        if after_bang.startswith(b"/") and all(32 <= b < 127 for b in line):
+            # Require a valid interpreter path prefix (e.g. #!/bin/sh, #! /bin/sh, #!/usr/bin/env python3).
+            first_tok = after_bang.split(None, 1)[0]
+            if len(first_tok) >= 5 and all(chr(b) in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-" for b in first_tok):
+                return "Unix script shebang (#!)", 0
+
+    # ELF: validate EI_CLASS, EI_DATA, and endian-matched e_type/e_machine (Linux ignores EI_OSABI/EI_VERSION).
+    pos = 0
+    while pos < limit:
+        hit = data.find(b"\x7fELF", pos, limit)
+        if hit == -1:
+            break
+        if hit + 20 <= n and data[hit + 4] in (1, 2) and data[hit + 5] in (1, 2):
+            endian = "<" if data[hit + 5] == 1 else ">"
+            e_type, e_machine = struct.unpack(f"{endian}HH", data[hit + 16 : hit + 20])
+            if e_type in (0, 1, 2, 3, 4) and e_machine in (0, 3, 8, 20, 21, 40, 62, 183, 243):
+                return "Linux ELF executable", hit
+        pos = hit + 1
+
+    # ZIP local file header: verify version, compression method (incl. zstd=93, AES=99), and printable UTF-8 filename.
+    pos = 0
+    while pos < limit:
+        hit = data.find(b"PK\x03\x04", pos, limit)
+        if hit == -1:
+            break
+        if hit + 30 <= n:
+            ver_needed, _flags, method = struct.unpack("<HHH", data[hit + 4 : hit + 10])
+            (fname_len,) = struct.unpack("<H", data[hit + 26 : hit + 28])
+            if ver_needed <= 63 and method in (0, 8, 12, 14, 93, 99) and 1 <= fname_len <= 512 and hit + 30 + fname_len <= n:
+                fname = data[hit + 30 : hit + 30 + fname_len]
+                if all(b >= 32 for b in fname):
+                    try:
+                        fname.decode("utf-8")
+                        return "ZIP / JAR / PyTorch archive (PK)", hit
+                    except UnicodeDecodeError:
+                        pass
+        pos = hit + 1
+
+    # 7-Zip: major version byte == 0
+    pos = 0
+    while pos < limit:
+        hit = data.find(b"7z\xbc\xaf\x27\x1c", pos, limit)
+        if hit == -1:
+            break
+        if hit + 7 <= n and data[hit + 6] == 0:
+            return "7-Zip archive", hit
+        pos = hit + 1
+
+    # RAR4/RAR5: version byte 0 or 1
+    pos = 0
+    while pos < limit:
+        hit = data.find(b"Rar!\x1a\x07", pos, limit)
+        if hit == -1:
+            break
+        if hit + 7 <= n and data[hit + 6] in (0, 1):
+            return "RAR archive", hit
+        pos = hit + 1
+
+    # Mach-O: validate cputype & filetype matching endianness (32-bit, 64-bit, and universal fat headers).
+    _macho_cpus = (7, 0x01000007, 12, 0x0100000C, 0x0200000C, 18, 0x01000012)
+    for sig, endian, label in (
+        (b"\xfe\xed\xfa\xce", ">", "Mach-O 32-bit executable"),
+        (b"\xce\xfa\xed\xfe", "<", "Mach-O 32-bit little-endian executable"),
+        (b"\xfe\xed\xfa\xcf", ">", "Mach-O 64-bit executable"),
+        (b"\xcf\xfa\xed\xfe", "<", "Mach-O 64-bit little-endian executable"),
+    ):
+        pos = 0
+        while pos < limit:
+            hit = data.find(sig, pos, limit)
+            if hit == -1:
+                break
+            if hit + 16 <= n:
+                cputype, _cpusub, filetype = struct.unpack(f"{endian}III", data[hit + 4 : hit + 16])
+                if cputype in _macho_cpus and 1 <= filetype <= 12:
+                    return label, hit
+            pos = hit + 1
+
+    pos = 0
+    while pos < limit:
+        hit = data.find(b"\xca\xfe\xba\xbe", pos, limit)
+        if hit == -1:
+            break
+        if hit + 12 <= n:
+            nfat_arch, first_cpu = struct.unpack(">II", data[hit + 4 : hit + 12])
+            if 1 <= nfat_arch <= 16 and first_cpu in _macho_cpus:
+                return "Mach-O universal executable", hit
+        pos = hit + 1
+
+    # Anchored interpreter shebangs (bounded to 128 bytes per hit to prevent quadratic scans).
+    for sig, label in (
+        (b"#!/bin/", "Unix script shebang (#!/bin/)"),
+        (b"#!/usr/bin/", "Unix script shebang (#!/usr/bin/)"),
+        (b"#!/usr/local/bin/", "Unix script shebang (#!/usr/local/bin/)"),
+        (b"#! /bin/", "Unix script shebang (#! /bin/)"),
+        (b"#! /usr/bin/", "Unix script shebang (#! /usr/bin/)"),
+        (b"#! /usr/local/bin/", "Unix script shebang (#! /usr/local/bin/)"),
+    ):
+        pos = 0
+        while pos < limit:
+            hit = data.find(sig, pos, limit)
+            if hit == -1:
+                break
+            nl = data.find(b"\n", hit, hit + 128)
+            line = data[hit:nl] if nl != -1 else data[hit : hit + 128]
+            if len(line) >= len(sig) + 1 and all(32 <= b < 127 for b in line):
+                after_bang = line[2:].lstrip(b" \t")
+                first_tok = after_bang.split(None, 1)[0]
+                if first_tok and all(chr(b) in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-" for b in first_tok):
+                    return label, hit
+            pos = hit + 1
+
+    return None
+
+
+def _corroborated_unknown_tail_magic(
+    data: bytes, *, window: int = 256, allow_short_at_zero: bool = True
+) -> str | None:
+    hit = _corroborated_unknown_tail_magic_at(data, window=window, allow_short_at_zero=allow_short_at_zero)
+    return hit[0] if hit is not None else None
 
 
 class GGUFParseError(ValueError):
@@ -280,6 +451,14 @@ class GGUFInspectResult:
     bytes_fetched: int | None = None
     # (offset relative to tensor data start, length) of every byte between tensors that no tensor uses
     padding_regions: list[tuple[int, int]] = field(default_factory=list)
+    # True when an unknown-size tensor interrupts llama.cpp's packing chain for later known tensors.
+    unknown_layout_unverified: bool = False
+    # True when known tensor ranges exist alongside unknown-size tensor spans that cannot be sized.
+    unknown_span_unverified: bool = False
+    # Highest offset (relative to tensor data start) of an unknown-size tensor.
+    unknown_last_offset: int | None = None
+    # Bounded (rel_offset, max_len) spans of mid-file unknown-size tensors followed by later tensors.
+    unknown_spans: list[tuple[int, int]] = field(default_factory=list)
 
     def to_summary(self) -> dict[str, Any]:
         return {
@@ -397,6 +576,8 @@ def parse_gguf_stream(
     other_str_overflow = False
     skip_budget = [MAX_TOTAL_SKIPPED_ELEMENTS]
     structural_anomalies: list[tuple[str, str, str, str]] = []
+    kv_key_bytes = 0
+    kv_key_budget_exceeded = False
     seen_kv_keys: set[str] = set()
     dup_kv_keys: list[str] = []
 
@@ -409,18 +590,41 @@ def parse_gguf_stream(
         ".expert_count": (1, 4096),
     }
 
-    for _ in range(kv_count):
+    _sev_rank = {"INFO": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+    gguf009_emitted = 0
+    gguf009_omitted = 0
+    gguf009_omitted_max_sev = "MEDIUM"
+
+    def _add_gguf009(sev: str, title: str, evidence: str) -> None:
+        nonlocal gguf009_emitted, gguf009_omitted, gguf009_omitted_max_sev
+        if gguf009_emitted < MAX_DUP_LIST:
+            structural_anomalies.append(("PS-GGUF-009", sev, title, evidence))
+            gguf009_emitted += 1
+        else:
+            gguf009_omitted += 1
+            if _sev_rank.get(sev, 0) > _sev_rank.get(gguf009_omitted_max_sev, 0):
+                gguf009_omitted_max_sev = sev
+
+    for kv_index in range(kv_count):
         key = _read_string(stream, max_len=4096)
         (vtype,) = struct.unpack("<I", _read_exact(stream, 4))
-        if key in seen_kv_keys:
-            dup_kv_keys.append(key)
-        seen_kv_keys.add(key)
+        if not kv_key_budget_exceeded:
+            key_nbytes = len(key.encode("utf-8"))
+            if kv_key_bytes + key_nbytes > MAX_KV_KEY_BYTES:
+                kv_key_budget_exceeded = True
+            else:
+                kv_key_bytes += key_nbytes
+                if key in seen_kv_keys and len(dup_kv_keys) < MAX_DUP_LIST:
+                    dup_kv_keys.append(key)
+                seen_kv_keys.add(key)
+        stored_key = key if not kv_key_budget_exceeded else f"kv#{kv_index}"
 
         if key == "general.alignment" and vtype != 4:
             # llama.cpp reads this key with gguf_get_val_u32 and rejects any other type.
-            structural_anomalies.append(
-                ("PS-GGUF-009", "MEDIUM", "general.alignment is not stored as UINT32 (llama.cpp rejects this file)",
-                 f"general.alignment value type={vtype}")
+            _add_gguf009(
+                "MEDIUM",
+                "general.alignment is not stored as UINT32 (llama.cpp rejects this file)",
+                f"general.alignment value type={vtype}",
             )
             if vtype in (5, 10, 11):
                 val = struct.unpack(SCALAR_FORMATS[vtype], _read_exact(stream, struct.calcsize(SCALAR_FORMATS[vtype])))[0]
@@ -434,13 +638,11 @@ def parse_gguf_stream(
             if 1 <= val <= 65536 and (val & (val - 1)) == 0:
                 alignment = int(val)
             else:
-                structural_anomalies.append(
-                    ("PS-GGUF-009", "HIGH", "Invalid or non-power-of-two general.alignment", f"general.alignment={val}")
-                )
+                _add_gguf009("HIGH", "Invalid or non-power-of-two general.alignment", f"general.alignment={val}")
             metadata[key] = int(val)
         elif key == "tokenizer.chat_template" or key.startswith("tokenizer.chat_template."):
             if vtype == 8:
-                chat_templates[key] = _read_string(stream)
+                chat_templates[stored_key] = _read_string(stream)
             else:
                 _skip_value(stream, vtype, skip_budget=skip_budget)
         elif key in SUMMARY_META_KEYS:
@@ -448,7 +650,7 @@ def parse_gguf_stream(
                 sval = _read_string(stream, max_len=1_000_000)
                 metadata[key] = sval[:512]
                 if len(sval) > 0:
-                    extra_strings[key] = sval
+                    extra_strings[stored_key] = sval
             elif vtype in SCALAR_FORMATS:
                 fmt = SCALAR_FORMATS[vtype]
                 metadata[key] = struct.unpack(fmt, _read_exact(stream, struct.calcsize(fmt)))[0]
@@ -459,13 +661,11 @@ def parse_gguf_stream(
             ival = int(struct.unpack(fmt, _read_exact(stream, struct.calcsize(fmt)))[0])
             for suf, (lo, hi) in arch_bounds.items():
                 if key.endswith(suf) and not (lo <= ival <= hi):
-                    structural_anomalies.append(
-                        (
-                            "PS-GGUF-009",
-                            "CRITICAL",
-                            f"Pathological GGUF architecture parameter `{key}` (CVE-2026-27940 / heap-overflow class)",
-                            f"{key}={ival} outside safe bounds [{lo}, {hi}]",
-                        )
+                    disp_key = stored_key if len(stored_key) <= 128 else stored_key[:125] + "..."
+                    _add_gguf009(
+                        "CRITICAL",
+                        f"Pathological GGUF architecture parameter `{disp_key}` (CVE-2026-27940 / heap-overflow class)",
+                        f"{disp_key}={ival} outside safe bounds [{lo}, {hi}]",
                     )
                     break
         elif vtype == 8 and (
@@ -476,19 +676,28 @@ def parse_gguf_stream(
             or "script" in key.lower()
         ):
             sval = _read_string(stream, max_len=2_000_000)
-            extra_strings[key] = sval
+            extra_strings[stored_key] = sval
         elif vtype == 8:
             if other_str_bytes < MAX_OTHER_STRING_BYTES:
                 sval = _read_string(stream, max_len=262_144)
                 other_str_bytes += len(sval)
                 if len(sval) >= 8:
-                    other_scalar_strings[key] = sval
+                    other_scalar_strings[stored_key] = sval
             else:
                 other_str_overflow = True
                 _skip_value(stream, vtype, skip_budget=skip_budget)
         else:
             _skip_value(stream, vtype, skip_budget=skip_budget)
 
+    if gguf009_omitted:
+        structural_anomalies.append(
+            (
+                "PS-GGUF-009",
+                gguf009_omitted_max_sev,
+                f"{gguf009_omitted} additional GGUF metadata/alignment anomaly(ies) omitted",
+                f"Capped per-entry PS-GGUF-009 findings at MAX_DUP_LIST={MAX_DUP_LIST} (highest omitted severity: {gguf009_omitted_max_sev})",
+            )
+        )
     if other_str_overflow:
         structural_anomalies.append(
             (
@@ -496,6 +705,16 @@ def parse_gguf_stream(
                 "HIGH",
                 "Custom GGUF string metadata exceeded inspection budget",
                 f"custom_string_bytes>{MAX_OTHER_STRING_BYTES}",
+            )
+        )
+
+    if kv_key_budget_exceeded:
+        structural_anomalies.append(
+            (
+                "PS-GGUF-016",
+                "HIGH",
+                "GGUF metadata key aggregate byte budget exceeded",
+                f"kv_key_bytes>{MAX_KV_KEY_BYTES} (remaining keys stored as compact labels; duplicate key checks skipped past budget)",
             )
         )
 
@@ -513,17 +732,33 @@ def parse_gguf_stream(
     max_tensor_end = 0
     unknown_types: set[int] = set()
     type_hist: dict[str, int] = {}
+    tensor_name_bytes = 0
+    tensor_name_budget_exceeded = False
     seen_tensors: set[str] = set()
     dup_tensors: list[str] = []
     overflow_tensors: list[str] = []
     tensor_ranges: list[tuple[int, int, str]] = []
     declared: list[tuple[str, int, int | None]] = []   # (name, offset, byte size or None if unknown)
+    unknown_seen = False
+    unknown_disrupts_layout = False
+    unknown_last_offset: int | None = None
 
-    for _ in range(tensor_count):
-        tname = _read_string(stream, max_len=4096)
-        if tname in seen_tensors:
-            dup_tensors.append(tname)
-        seen_tensors.add(tname)
+    for tensor_index in range(tensor_count):
+        raw_tname = _read_string(stream, max_len=4096)
+        if not tensor_name_budget_exceeded:
+            tname_nbytes = len(raw_tname.encode("utf-8"))
+            if tensor_name_bytes + tname_nbytes > MAX_TENSOR_NAME_BYTES:
+                tensor_name_budget_exceeded = True
+                tname = f"tensor#{tensor_index}"
+            else:
+                tensor_name_bytes += tname_nbytes
+                tname = raw_tname
+                if tname in seen_tensors:
+                    if len(dup_tensors) < MAX_DUP_LIST:
+                        dup_tensors.append(tname)
+                seen_tensors.add(tname)
+        else:
+            tname = f"tensor#{tensor_index}"
 
         (n_dims,) = struct.unpack("<I", _read_exact(stream, 4))
         if n_dims == 0 or n_dims > 4:
@@ -550,17 +785,24 @@ def parse_gguf_stream(
                 dim_overflow = True
                 break
 
-        if dim_overflow or offset > (1 << 50):
+        if (dim_overflow or offset > (1 << 50)) and len(overflow_tensors) < MAX_DUP_LIST:
             overflow_tensors.append(f"{tname}(dims={dims}, off={offset})")
 
         tinfo = GGML_TYPES.get(ggml_type)
         if tinfo is None:
             unknown_types.add(ggml_type)
+            unknown_seen = True
+            if unknown_last_offset is None or offset > unknown_last_offset:
+                unknown_last_offset = offset
             type_name = f"UNKNOWN_{ggml_type}"
             type_hist[type_name] = type_hist.get(type_name, 0) + 1
             max_tensor_end = max(max_tensor_end, offset)
             declared.append((tname, offset, None))
         else:
+            if unknown_seen:
+                # A known tensor declared after an unknown-size tensor cannot be checked against
+                # llama.cpp's running packing offset; later padding still needs scanning.
+                unknown_disrupts_layout = True
             type_name, block_size, type_size = tinfo
             type_hist[type_name] = type_hist.get(type_name, 0) + 1
             if not dim_overflow:
@@ -573,6 +815,15 @@ def parse_gguf_stream(
             else:
                 declared.append((tname, offset, None))
 
+    if tensor_name_budget_exceeded:
+        structural_anomalies.append(
+            (
+                "PS-GGUF-015",
+                "HIGH",
+                "GGUF tensor name aggregate byte budget exceeded",
+                f"tensor_name_bytes>{MAX_TENSOR_NAME_BYTES} (remaining names stored as compact labels; duplicate tensor checks skipped past budget)",
+            )
+        )
     if dup_tensors:
         structural_anomalies.append(
             (
@@ -609,21 +860,54 @@ def parse_gguf_stream(
     # padded to `alignment`, in declaration order. Anything else is either broken or room to hide data.
     layout_errors: list[str] = []
     expected: int | None = 0
-    prev_end: int | None = 0
     for tname, offset, nbytes in declared:
         if expected is not None and offset != expected:
             layout_errors.append(f"{tname}: offset {offset}, llama.cpp expects {expected}")
         expected = None if nbytes is None else _align_up(offset + nbytes, alignment)
-    # Unused space is measured in byte order (declaration order may differ in a malformed file), and only
-    # up to the first tensor whose size is unknown.
-    for tname, offset, nbytes in sorted(declared, key=lambda d: d[1]):
-        if prev_end is None:
-            break
-        if offset > prev_end:
-            padding_regions.append((prev_end, offset - prev_end))
-            if offset - prev_end >= alignment:
-                inter_tensor_gaps.append((prev_end, offset - prev_end))
-        prev_end = None if nbytes is None else max(prev_end, offset + nbytes)
+    # Scan unused gaps between known tensor ranges while excluding spans owned by unknown-size tensors.
+    unknown_offsets = sorted(offset for _tname, offset, nbytes in declared if nbytes is None)
+    if tensor_ranges:
+        sorted_ranges = sorted(tensor_ranges, key=lambda x: x[0])
+        first_known_offset = sorted_ranges[0][0]
+        unknown_before_first = bool(unknown_offsets and unknown_offsets[0] < first_known_offset)
+        # If an unknown-size tensor precedes the first known tensor, still scan any leading gap
+        # strictly before that unknown tensor's offset, then resume after its unchecked span.
+        if unknown_before_first and unknown_offsets[0] > 0:
+            lead_gap = unknown_offsets[0]
+            padding_regions.append((0, lead_gap))
+            if lead_gap >= alignment:
+                inter_tensor_gaps.append((0, lead_gap))
+        gap_prev_end = first_known_offset if unknown_before_first else 0
+        for offset, end_off, _tname in sorted_ranges:
+            if offset > gap_prev_end:
+                idx = bisect.bisect_left(unknown_offsets, gap_prev_end)
+                if idx < len(unknown_offsets) and unknown_offsets[idx] < offset:
+                    # An unknown-size tensor sits between gap_prev_end and offset: only bytes strictly
+                    # before that unknown tensor are padding; bytes from its offset onward are live data.
+                    u_off = unknown_offsets[idx]
+                    if u_off > gap_prev_end:
+                        gap = u_off - gap_prev_end
+                        padding_regions.append((gap_prev_end, gap))
+                        if gap >= alignment:
+                            inter_tensor_gaps.append((gap_prev_end, gap))
+                else:
+                    gap = offset - gap_prev_end
+                    padding_regions.append((gap_prev_end, gap))
+                    if gap >= alignment:
+                        inter_tensor_gaps.append((gap_prev_end, gap))
+            gap_prev_end = max(gap_prev_end, end_off)
+        # Include any known padding between the last known tensor and a trailing unknown-size tensor.
+        idx = bisect.bisect_left(unknown_offsets, gap_prev_end)
+        if idx < len(unknown_offsets) and unknown_offsets[idx] > gap_prev_end:
+            gap = unknown_offsets[idx] - gap_prev_end
+            padding_regions.append((gap_prev_end, gap))
+            if gap >= alignment:
+                inter_tensor_gaps.append((gap_prev_end, gap))
+    elif unknown_offsets and unknown_offsets[0] > 0:
+        gap = unknown_offsets[0]
+        padding_regions.append((0, gap))
+        if gap >= alignment:
+            inter_tensor_gaps.append((0, gap))
     if layout_errors:
         structural_anomalies.append(
             (
@@ -658,6 +942,26 @@ def parse_gguf_stream(
             else:
                 eof_status = "verified"
 
+    # Bounded spans for mid-file unknown-size tensors so signature checks cover them as well as the tail.
+    unknown_spans: list[tuple[int, int]] = []
+    unknown_spans_capped = False
+    if unknown_types and declared:
+        all_offsets = sorted({off for _tname, off, _nbytes in declared})
+        seen_u_offs: set[int] = set()
+        for _tname, u_off, nbytes in declared:
+            if nbytes is not None or u_off in seen_u_offs:
+                continue
+            seen_u_offs.add(u_off)
+            nxt_idx = bisect.bisect_right(all_offsets, u_off)
+            if nxt_idx < len(all_offsets):
+                u_len = all_offsets[nxt_idx] - u_off
+                if u_len > 0:
+                    if len(unknown_spans) >= 32:
+                        unknown_spans_capped = True
+                        break
+                    unknown_spans.append((u_off, u_len))
+    unknown_spans.sort()
+
     return GGUFInspectResult(
         version=version,
         tensor_count=tensor_count,
@@ -679,6 +983,10 @@ def parse_gguf_stream(
         inter_tensor_gaps=inter_tensor_gaps,
         bytes_fetched=stream.bytes_fetched if isinstance(stream, HttpRangeReader) else None,
         padding_regions=padding_regions,
+        unknown_layout_unverified=unknown_disrupts_layout,
+        unknown_span_unverified=bool(unknown_types and tensor_ranges) or unknown_spans_capped,
+        unknown_last_offset=unknown_last_offset,
+        unknown_spans=unknown_spans,
     )
 
 
@@ -798,6 +1106,50 @@ def _first_nonzero(reader: Callable[[int, int], bytes], offset: int, length: int
     return None, b"", True
 
 
+def _coalesce_padding_windows(
+    abs_regions: list[tuple[int, int]],
+) -> list[tuple[int, int, list[tuple[int, int]]]]:
+    """Merge consecutive sorted padding regions separated by <= REMOTE_PADDING_COALESCE_GAP into bounded windows."""
+    windows: list[tuple[int, int, list[tuple[int, int]]]] = []
+    for off, ln in sorted(abs_regions):
+        if ln <= 0:
+            continue
+        s, e = off, off + ln
+        if windows:
+            ws, we, items = windows[-1]
+            if s - we <= REMOTE_PADDING_COALESCE_GAP and (max(we, e) - ws) <= REMOTE_PADDING_COALESCE_SPAN:
+                items.append((off, ln))
+                if e > we:
+                    windows[-1] = (ws, e, items)
+                continue
+        windows.append((s, e, [(off, ln)]))
+    return windows
+
+
+def _emit_padding_finding(
+    findings: list[Finding], location: str, abs_off: int, gap_len: int, at: int, sample: bytes
+) -> None:
+    magic_hit = find_magic(sample)
+    findings.append(
+        Finding(
+            rule_id="PS-GGUF-010",
+            category="gguf_inter_tensor_slack_payload",
+            severity="CRITICAL" if magic_hit else "HIGH",
+            confidence="HIGH",
+            title="Hidden non-zero data in GGUF padding (space no tensor uses)",
+            location=location,
+            detail=(
+                f"Found non-zero bytes at offset {at:,} inside a {gap_len:,}-byte unused region"
+                + (f" matching {magic_hit}." if magic_hit else ".")
+            ),
+            evidence=f"gap_offset={abs_off}, gap_bytes={gap_len}, head_hex={sample[:20].hex()}",
+            remediation="Quarantine this file; GGUF writers fill padding with zeros.",
+            mitre_atlas="AML.T0010",
+            owasp_llm="LLM04:2025 Supply Chain",
+        )
+    )
+
+
 def analyze_gguf_result(
     result: GGUFInspectResult,
     location: str,
@@ -878,52 +1230,255 @@ def analyze_gguf_result(
                 result.eof_check_status = "verified_with_zero_pad"
                 findings.extend(_inspect_trailing_bytes(b"\x00", result.trailing_bytes, result.alignment, location))
 
-    if result.unknown_ggml_types:
-        findings.append(
-            Finding(
-                rule_id="PS-GGUF-012",
-                category="gguf_unknown_tensor_type",
-                # MEDIUM when it stops the end-of-file check: llama.cpp rejects type ids it does not know, and an
-                # unverifiable tail is exactly where an appended payload would sit.
-                severity="INFO" if result.eof_check_status != "unknown_ggml_type" else "MEDIUM",
-                confidence="HIGH",
-                title="GGUF uses tensor type(s) this scanner does not know",
-                location=location,
-                detail=(
-                    f"Tensor type id(s) {result.unknown_ggml_types} are not in Patriot Shield's ggml table. "
-                    + ("The end of the file could not be verified." if result.eof_check_status == "unknown_ggml_type"
-                       else "Layout and end-of-file checks still ran from the known tensors.")
-                ),
-                evidence=f"unknown_types={result.unknown_ggml_types}",
-                remediation="Make sure your loader supports these types; verify the file's SHA-256 with its publisher.",
+    if (
+        result.eof_check_status == "unknown_ggml_type"
+        and result.unknown_last_offset is not None
+        and tail_reader is not None
+        and result.actual_size is not None
+    ):
+        span_start = result.tensor_data_start + result.unknown_last_offset
+        span_len = max(0, result.actual_size - span_start)
+        if span_len > 0:
+            span_budget_max = (16 if thorough else 4) * 1024 * 1024
+            budget = [span_budget_max]
+            matched_magic: str | None = None
+            match_at: int | None = None
+            _complete = True
+            try:
+                at, sample, _complete = _first_nonzero(tail_reader, span_start, span_len, budget)
+            except Exception:
+                at, sample, _complete = None, b"", False
+            if at is not None:
+                stripped = sample.lstrip(b"\x00")
+                # Require corroboration and only allow 2-byte MZ/#! heuristics when preceded by zero padding.
+                allow_short = at != span_start and (at - span_start) >= 16
+                hit_res = _corroborated_unknown_tail_magic_at(
+                    stripped, window=len(stripped), allow_short_at_zero=allow_short
+                )
+                if hit_res is not None:
+                    matched_magic, rel_off = hit_res
+                    match_at = at + rel_off
+            # Always inspect the final 64 KiB independently of `_first_nonzero`'s budget so large
+            # zero-filled spans cannot starve the EOF overlay check.
+            tail_window_incomplete = False
+            if not matched_magic and span_len > 64:
+                tail_len = min(span_len, 65_536)
+                tail_start = result.actual_size - tail_len
+                try:
+                    tail_bytes = tail_reader(tail_start, tail_len)
+                except Exception:
+                    tail_bytes = b""
+                    tail_window_incomplete = True
+                else:
+                    if len(tail_bytes) < tail_len:
+                        tail_window_incomplete = True
+                if tail_bytes:
+                    hit_res = _corroborated_unknown_tail_magic_at(
+                        tail_bytes, window=len(tail_bytes), allow_short_at_zero=False
+                    )
+                    if hit_res is not None:
+                        matched_magic, rel_off = hit_res
+                        match_at = tail_start + rel_off
+                    else:
+                        zrun = b"\x00" * 256
+                        pos = 0
+                        checks = 0
+                        while pos < len(tail_bytes) and checks < 64:
+                            zpos = tail_bytes.find(zrun, pos)
+                            if zpos == -1:
+                                break
+                            nz = zpos + len(zrun)
+                            while nz < len(tail_bytes) and tail_bytes[nz] == 0:
+                                nz += 1
+                            if nz >= len(tail_bytes):
+                                break
+                            hit_res = _corroborated_unknown_tail_magic_at(
+                                tail_bytes[nz:], window=256, allow_short_at_zero=True
+                            )
+                            if hit_res is not None:
+                                matched_magic, rel_off = hit_res
+                                match_at = tail_start + nz + rel_off
+                                break
+                            pos = nz + 1
+                            checks += 1
+            gap_uninspected = (
+                at is not None
+                and span_len > 64
+                and (at + len(sample)) < (result.actual_size - min(span_len, 65_536))
             )
-        )
-
-    # Every unused byte inside the file must be zero: header padding and the padding between tensors.
-    if tail_reader is not None:
-        regions = [(result.header_end_offset, result.tensor_data_start - result.header_end_offset)]
-        if thorough:
-            regions += [(result.tensor_data_start + off, ln) for off, ln in result.padding_regions]
-        else:
-            regions += [(result.tensor_data_start + off, ln) for off, ln in result.inter_tensor_gaps[:16]]
-            unchecked = len(result.padding_regions) - min(len(result.inter_tensor_gaps), 16)
-            if result.alignment > 32 and unchecked > 0:
+            if matched_magic and match_at is not None:
                 findings.append(
                     Finding(
-                        rule_id="PS-GGUF-013",
-                        category="gguf_padding_unchecked_remote",
-                        severity="LOW",
+                        rule_id="PS-GGUF-002",
+                        category="gguf_eof_executable_overlay",
+                        severity="CRITICAL",
                         confidence="HIGH",
-                        title=f"Non-default alignment ({result.alignment}) leaves padding a remote scan cannot check",
+                        title="Executable or archive payload found in unchecked bytes after unknown-size GGUF tensor",
                         location=location,
-                        detail=f"{unchecked} padding region(s) between tensors (up to {result.alignment - 1} bytes each) were not read remotely.",
-                        remediation="Scan the downloaded file locally to check every padding byte.",
+                        detail=(
+                            f"Found executable/archive signature ({matched_magic}) in unchecked bytes after "
+                            f"unknown-size tensor offset {span_start:,}; total unchecked span {span_len:,} bytes."
+                        ),
+                        evidence=f"span_bytes={span_len}, signature={matched_magic}, offset={match_at}",
+                        remediation="Do not trust or execute this file. Strip overlays or download from an official verified source.",
                         mitre_atlas="AML.T0010",
                         owasp_llm="LLM04:2025 Supply Chain",
                     )
                 )
-        budget = [(256 if thorough else 16) * 1024 * 1024]
+            elif (at is None and not _complete) or span_len > span_budget_max or tail_window_incomplete or gap_uninspected:
+                result.unknown_span_unverified = True
+
+    if result.unknown_spans and tail_reader is None:
+        result.unknown_span_unverified = True
+    elif result.unknown_spans and tail_reader is not None:
+        if len(result.unknown_spans) > 32:
+            result.unknown_span_unverified = True
+        mid_budget = (4 if thorough else 1) * 1024 * 1024
+        for u_rel, u_len in result.unknown_spans[:32]:
+            if mid_budget <= 0:
+                result.unknown_span_unverified = True
+                break
+            read_len = min(u_len, 65_536, mid_budget)
+            if read_len < u_len:
+                result.unknown_span_unverified = True
+            abs_u = result.tensor_data_start + u_rel
+            try:
+                u_bytes = tail_reader(abs_u, read_len)
+            except Exception:
+                result.unknown_span_unverified = True
+                continue
+            mid_budget -= len(u_bytes)
+            if len(u_bytes) < read_len:
+                result.unknown_span_unverified = True
+            if not u_bytes:
+                continue
+            stripped = u_bytes.lstrip(b"\x00")
+            if not stripped:
+                continue
+            zero_lead = len(u_bytes) - len(stripped)
+            hit_res = _corroborated_unknown_tail_magic_at(
+                stripped, window=len(stripped), allow_short_at_zero=(zero_lead >= 16)
+            )
+            if hit_res is not None:
+                hit, rel_off = hit_res
+                exact_off = abs_u + zero_lead + rel_off
+                findings.append(
+                    Finding(
+                        rule_id="PS-GGUF-002",
+                        category="gguf_eof_executable_overlay",
+                        severity="CRITICAL",
+                        confidence="HIGH",
+                        title="Executable or archive payload found inside mid-file unknown-size GGUF tensor span",
+                        location=location,
+                        detail=(
+                            f"Found executable/archive signature ({hit}) inside unknown-size tensor span "
+                            f"at offset {exact_off:,} (span {u_len:,} bytes)."
+                        ),
+                        evidence=f"span_bytes={u_len}, signature={hit}, offset={exact_off}",
+                        remediation="Do not trust or execute this file. Verify against an official upstream release.",
+                        mitre_atlas="AML.T0010",
+                        owasp_llm="LLM04:2025 Supply Chain",
+                    )
+                )
+                break
+
+    if result.unknown_ggml_types:
+        unknown_blocks_eof = result.eof_check_status == "unknown_ggml_type"
+        layout_unverified = result.unknown_layout_unverified
+        if unknown_blocks_eof:
+            unknown_detail = "The end of the file could not be verified."
+        elif layout_unverified:
+            unknown_detail = (
+                "Layout verification after unknown-size tensors could not be completed; "
+                "padding gaps between known tensor ranges were still scanned."
+            )
+        else:
+            unknown_detail = (
+                "Layout and end-of-file checks ran from known tensors; unknown-type tensor spans could not be fully sized."
+                if result.unknown_span_unverified
+                else "Layout and end-of-file checks still ran from the known tensors."
+            )
+        findings.append(
+            Finding(
+                rule_id="PS-GGUF-012",
+                category="gguf_unknown_tensor_type",
+                # MEDIUM when it stops the end-of-file check or disrupts llama.cpp's packing chain:
+                # an unverifiable tail/layout is exactly where appended or hidden payloads sit.
+                severity="MEDIUM" if unknown_blocks_eof or layout_unverified else "INFO",
+                confidence="HIGH",
+                title="GGUF uses tensor type(s) this scanner does not know",
+                location=location,
+                detail=f"Tensor type id(s) {result.unknown_ggml_types} are not in Patriot Shield's ggml table. " + unknown_detail,
+                evidence=f"unknown_types={result.unknown_ggml_types}",
+                remediation="Make sure your loader supports these types; verify the file's SHA-256 with its publisher.",
+            )
+        )
+        if layout_unverified or result.unknown_span_unverified:
+            findings.append(
+                Finding(
+                    rule_id="PS-GGUF-013",
+                    category="gguf_padding_unchecked",
+                    severity="MEDIUM",
+                    confidence="HIGH",
+                    title="Unknown GGUF tensor types leave padding spans unchecked",
+                    location=location,
+                    detail="Unknown-size tensor(s) interrupt llama.cpp's packing chain, so spans covered by "
+                    "those tensors could not be verified; gaps between known tensor ranges were still scanned.",
+                    evidence=f"unknown_types={result.unknown_ggml_types}",
+                    remediation="Scan with a loader/version that supports these tensor types, or inspect the file locally with full type support.",
+                    mitre_atlas="AML.T0010",
+                    owasp_llm="LLM04:2025 Supply Chain",
+                )
+            )
+
+    # Every unused byte inside the file must be zero: header padding and the padding between tensors.
+    if tail_reader is not None:
+        regions = [(result.header_end_offset, result.tensor_data_start - result.header_end_offset)]
         unchecked_regions = 0
+        budget = [(256 if thorough else 16) * 1024 * 1024]
+        coalesced_windows: list[tuple[int, int, list[tuple[int, int]]]] = []
+        if thorough:
+            regions += [(result.tensor_data_start + off, ln) for off, ln in result.padding_regions]
+        else:
+            # Prioritize gaps >= alignment, then remaining sub-alignment padding regions.
+            gap_items: list[tuple[int, int]] = []
+            sub_items: list[tuple[int, int]] = []
+            seen_pad: set[tuple[int, int]] = set()
+            for item in result.inter_tensor_gaps:
+                if item not in seen_pad:
+                    seen_pad.add(item)
+                    gap_items.append(item)
+            for item in result.padding_regions:
+                if item not in seen_pad:
+                    seen_pad.add(item)
+                    sub_items.append(item)
+            ordered = gap_items + sub_items
+            if len(ordered) <= REMOTE_PADDING_COALESCE_THRESHOLD:
+                regions += [(result.tensor_data_start + off, ln) for off, ln in ordered]
+            else:
+                gap_windows = _coalesce_padding_windows([(result.tensor_data_start + off, ln) for off, ln in gap_items])
+                pad_windows = _coalesce_padding_windows([(result.tensor_data_start + off, ln) for off, ln in sub_items])
+                windows = gap_windows + pad_windows
+                coalesced_windows = windows[:MAX_REMOTE_PADDING_REGIONS]
+                unchecked_regions = sum(len(items) for _, _, items in windows[MAX_REMOTE_PADDING_REGIONS:])
+        padding_findings_emitted = 0
+        extra_nonzero_regions = 0
+        max_omitted_pad_sev = "HIGH"
+        omitted_pad_magic: str | None = None
+
+        def _record_pad_hit(abs_off: int, gap_len: int, at: int, sample: bytes) -> None:
+            nonlocal padding_findings_emitted, extra_nonzero_regions, max_omitted_pad_sev, omitted_pad_magic
+            if padding_findings_emitted < MAX_PADDING_FINDINGS:
+                _emit_padding_finding(findings, location, abs_off, gap_len, at, sample)
+                padding_findings_emitted += 1
+            else:
+                extra_nonzero_regions += 1
+                magic_hit = find_magic(sample)
+                if magic_hit:
+                    max_omitted_pad_sev = "CRITICAL"
+                    if omitted_pad_magic is None:
+                        omitted_pad_magic = magic_hit
+
         for abs_off, gap_len in regions:
             if gap_len <= 0:
                 continue
@@ -935,43 +1490,76 @@ def analyze_gguf_result(
                 unchecked_regions += 1
             if at is None:
                 continue
-            magic_hit = find_magic(sample)
+            _record_pad_hit(abs_off, gap_len, at, sample)
+        for ws, we, items in coalesced_windows:
+            if len(items) == 1:
+                abs_off, gap_len = items[0]
+                try:
+                    at, sample, complete = _first_nonzero(tail_reader, abs_off, gap_len, budget)
+                except Exception:
+                    at, sample, complete = None, b"", False
+                if not complete:
+                    unchecked_regions += 1
+                if at is not None:
+                    _record_pad_hit(abs_off, gap_len, at, sample)
+                continue
+            span_len = we - ws
+            if budget[0] < span_len:
+                unchecked_regions += len(items)
+                continue
+            try:
+                chunk = tail_reader(ws, span_len)
+            except Exception:
+                unchecked_regions += len(items)
+                continue
+            budget[0] -= len(chunk)
+            if len(chunk) < span_len:
+                unchecked_regions += len(items)
+                continue
+            for abs_off, gap_len in items:
+                sub = chunk[abs_off - ws : abs_off - ws + gap_len]
+                stripped = sub.lstrip(b"\x00")
+                if stripped:
+                    at = abs_off + (gap_len - len(stripped))
+                    _record_pad_hit(abs_off, gap_len, at, stripped[:256])
+        if extra_nonzero_regions:
+            detail_extra = (
+                f"Capped per-region padding findings at MAX_PADDING_FINDINGS={MAX_PADDING_FINDINGS}; "
+                f"{extra_nonzero_regions} additional region(s) contained non-zero bytes "
+                f"(highest omitted severity: {max_omitted_pad_sev}"
+                + (f", matching {omitted_pad_magic}" if omitted_pad_magic else "")
+                + ")."
+            )
             findings.append(
                 Finding(
                     rule_id="PS-GGUF-010",
                     category="gguf_inter_tensor_slack_payload",
-                    severity="CRITICAL" if magic_hit else "HIGH",
+                    severity=max_omitted_pad_sev,
                     confidence="HIGH",
-                    title="Hidden non-zero data in GGUF padding (space no tensor uses)",
+                    title=f"{extra_nonzero_regions} additional non-zero GGUF padding region(s) omitted",
                     location=location,
-                    detail=(
-                        f"Found non-zero bytes at offset {at:,} inside a {gap_len:,}-byte unused region"
-                        + (f" matching {magic_hit}." if magic_hit else ".")
-                    ),
-                    evidence=f"gap_offset={abs_off}, gap_bytes={gap_len}, head_hex={sample[:20].hex()}",
+                    detail=detail_extra,
                     remediation="Quarantine this file; GGUF writers fill padding with zeros.",
                     mitre_atlas="AML.T0010",
                     owasp_llm="LLM04:2025 Supply Chain",
                 )
             )
-            break
-        else:
-            if unchecked_regions:
-                findings.append(
-                    Finding(
-                        rule_id="PS-GGUF-013",
-                        category="gguf_padding_unchecked",
-                        severity="MEDIUM",
-                        confidence="HIGH",
-                        title="Some unused regions of the GGUF file could not be read",
-                        location=location,
-                        detail=f"{unchecked_regions} padding region(s) were not fully read (read error or byte budget), "
-                        "so hidden data there was not ruled out.",
-                        remediation="Scan the downloaded file locally to check every padding byte.",
-                        mitre_atlas="AML.T0010",
-                        owasp_llm="LLM04:2025 Supply Chain",
-                    )
+        if unchecked_regions:
+            findings.append(
+                Finding(
+                    rule_id="PS-GGUF-013",
+                    category="gguf_padding_unchecked",
+                    severity="MEDIUM",
+                    confidence="HIGH",
+                    title="Some unused regions of the GGUF file could not be read",
+                    location=location,
+                    detail=f"{unchecked_regions} padding region(s) were not fully read (read error, byte budget, or remote window cap), "
+                    "so hidden data there was not ruled out.",
+                    remediation="Scan the downloaded file locally to check every padding byte.",
+                    mitre_atlas="AML.T0010",
+                    owasp_llm="LLM04:2025 Supply Chain",
                 )
+            )
 
     # Scan all chat templates (regex + structural Jinja anti-obfuscation + Unicode smuggling)
     for key, tmpl in result.chat_templates.items():

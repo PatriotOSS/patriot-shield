@@ -13,6 +13,7 @@ from .rules import check_hidden_unicode, run_pattern_rules, TEMPLATE_RULES
 from .schema import Finding
 
 MAX_SAFETENSORS_HEADER = 100 * 1024 * 1024  # 100 MiB
+SAFETENSORS_SNIFF_PROBE = 64 * 1024        # bounded JSON-header probe used for extension-independent sniffing
 
 # Bytes per element (sub-byte types are checked against whole bytes, rounding up).
 SAFETENSORS_DTYPE_BITS = {
@@ -48,6 +49,55 @@ def _scan_region(f: Any, start: int, length: int, budget: list[int]) -> tuple[in
     except OSError:
         return None, b"", False
     return None, b"", True
+
+
+def sniff_safetensors_stream(fileobj: Any, size: int) -> bool:
+    """Return True if the stream starts with a plausible SafeTensors header, regardless of extension.
+
+    Reads only the 8-byte header length and a bounded JSON-header probe so it can run on local and
+    HTTP-Range streams before format dispatch. The full validator still decides severity/findings.
+    """
+    try:
+        if not isinstance(size, int) or size < 9:
+            return False
+        fileobj.seek(0)
+        raw_len = fileobj.read(8)
+        if len(raw_len) < 8:
+            return False
+        (hlen,) = struct.unpack("<Q", raw_len)
+        if hlen == 0 or hlen > MAX_SAFETENSORS_HEADER or 8 + hlen > size:
+            return False
+        probe_len = min(hlen, SAFETENSORS_SNIFF_PROBE)
+        probe = fileobj.read(probe_len)
+        if len(probe) < probe_len:
+            return False
+        if hlen <= SAFETENSORS_SNIFF_PROBE:
+            header = json.loads(probe.decode("utf-8"))
+            if not isinstance(header, dict) or not header:
+                return False
+            if "__metadata__" in header:
+                return True
+            return any(
+                isinstance(v, dict) and "dtype" in v and "shape" in v and "data_offsets" in v
+                for v in header.values()
+            )
+        stripped = probe.lstrip()
+        return b"\x00" not in probe and stripped.startswith(b"{") and (
+            (b'"dtype"' in probe and b'"shape"' in probe and b'"data_offsets"' in probe)
+            or b'"__metadata__"' in probe
+        )
+    except (ValueError, UnicodeDecodeError, struct.error, TypeError):
+        return False
+
+
+def sniff_safetensors_file(path: Path, *, size: int | None = None) -> bool:
+    """Extension-independent SafeTensors sniff for a local file."""
+    size = size if size is not None else path.stat().st_size
+    try:
+        with path.open("rb") as f:
+            return sniff_safetensors_stream(f, size)
+    except OSError:
+        return False
 
 
 def scan_safetensors_file(
