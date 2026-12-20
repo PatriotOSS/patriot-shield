@@ -8,6 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.6.5] - 2026-12-19
+
+### Changed
+- **PyPI documentation sync:** Streamlined `README.md` to lead with `pip install patriot-shield` (plus one-shot `uvx patriot-shield` / `pipx run patriot-shield`), added the PyPI badge, and removed duplicate install blocks so the published PyPI project page reflects the simpler zero-`git` workflow.
+- **Exact MSAF JSON paths in `AGENTS.md`:** Documented `counts`, `coverage`, `limitations`, `subject.revision`, and `subject.metadata.pinned_download_cmd` matching `schema.py` verbatim.
+
+---
+
 ## [0.6.4] - 2026-12-19
 
 ### Security & Hardening
