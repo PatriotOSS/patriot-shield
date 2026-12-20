@@ -11,8 +11,12 @@ Patriot Shield is a zero-dependency, read-only, Python 3.10+ security scanner fo
 Choose one:
 
 ```bash
-# Install from PyPI (recommended, no git required)
+# Install from PyPI (recommended, zero deps, no git required)
 pip install patriot-shield
+
+# Or run one-shot without installing permanently
+uvx patriot-shield https://huggingface.co/<org>/<repo>
+pipx run patriot-shield https://huggingface.co/<org>/<repo>
 
 # Or install directly from GitHub
 python -m pip install --no-deps git+https://github.com/PatriotOSS/patriot-shield.git
@@ -68,16 +72,19 @@ Read these fields from `--json report.json`:
 
 - `verdict`: One of `NO_FINDINGS_IN_TESTED_SCOPE`, `REVIEW_RECOMMENDED`, `SUSPICIOUS`, `MALICIOUS_INDICATORS_DETECTED`, `SCAN_ERROR`.
 - `max_severity`: Highest finding severity (`INFO`, `LOW`, `MEDIUM`, `HIGH`, `CRITICAL`).
+- `counts`: Severity counts (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO`).
 - `findings`: List of findings (`rule_id`, `severity`, `confidence`, `title`, `location`, `detail`, `evidence`, `remediation`).
 - `errors`: Non-empty whenever any file or remote check failed.
-- `scope_notes`: Explains partial/skipped coverage (e.g., default 8-GGUF cap, prefix-only `.h5`/`.onnx` reads, remote compressed archives).
-- `template_diff`: Upstream base-model `chat_template` comparison (status, base revision, line counts).
-- `pinned_download_cmd`: Present only when an immutable 40-hex commit SHA is resolved, `errors` is empty, and scope is complete.
+- `coverage`: Per-check coverage status map.
+- `limitations`: Explains static limits and partial/skipped coverage (e.g., default 8-GGUF cap, prefix-only `.h5`/`.onnx` reads, remote compressed archives).
+- `template_diff`: Upstream base-model `chat_template` comparison (status, base reference, hashes, line counts).
+- `subject.revision`: Resolved immutable 40-hex commit SHA when scanning a Hugging Face repo.
+- `subject.metadata.pinned_download_cmd`: Present only when an immutable 40-hex commit SHA is resolved, `errors` is empty, and scope is complete.
 
 ## Pinning & Safety Rules
 
 1. **Always scan before downloading.** Never run `hf download` or `huggingface-cli download` on an untrusted repo before scanning.
-2. **Honor `pinned_download_cmd`.** Use the exact printed `pinned_download_cmd` only when the scan exits `0`, `errors` is empty, and `scope_notes` does not show skipped target files. Never strip `--revision <40-hex-sha>`.
+2. **Honor `subject.metadata.pinned_download_cmd`.** Use the exact printed `Pin Cmd` (`subject.metadata.pinned_download_cmd`) only when the scan exits `0`, `errors` is empty, and `limitations` does not show skipped target files. Never strip `--revision <40-hex-sha>`.
 3. **Secrets strictly via environment variables.**
    - Use `HF_TOKEN` for private/gated Hugging Face repositories.
    - Use `PATRIOT_SHIELD_API_KEY` for `probe` (never pass `--api-key` on the command line).

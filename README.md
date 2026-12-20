@@ -28,16 +28,11 @@
 
 You do not need to be a security engineer to use Patriot Shield. It works out of the box with **Python 3.10+** and zero extra packages.
 
-1. **Install it once**
+1. **Install it once (no `git`, zero dependencies)**
    ```bash
    pip install patriot-shield
    ```
-   Or clone it locally for development:
-   ```bash
-   git clone https://github.com/PatriotOSS/patriot-shield.git
-   cd patriot-shield
-   python -m pip install --no-deps -e .
-   ```
+   *(Or run one-shot with `uvx patriot-shield <link>` / `pipx run patriot-shield <link>`.)*
 2. **Paste a Hugging Face link from your browser — before you download**
    ```bash
    patriot-shield https://huggingface.co/PatriotOSS/Patriot-Qwen4-35B-A3B-GGUF
@@ -81,7 +76,7 @@ Note: Static inspection verifies the tested scope only; it cannot prove the abse
 Use Claude Code, Codex, Cursor, Hermes, or another AI coding agent? Paste this prompt into your agent and let it handle setup and scanning for you:
 
 ```text
-Install Patriot Shield using https://github.com/PatriotOSS/patriot-shield/blob/main/AGENTS.md and always scan Hugging Face model repos with it before downloading weights. Stop and show me the findings if the exit code is non-zero or any errors appear, and only download using the exact printed Pin Cmd when the scan passes cleanly.
+Run `pip install patriot-shield`, read https://github.com/PatriotOSS/patriot-shield/blob/main/AGENTS.md, and always scan Hugging Face model repos with Patriot Shield before downloading weights. Stop and show me the findings if the exit code is non-zero or any errors appear, and only download using the exact printed Pin Cmd when the scan passes cleanly.
 ```
 
 See **[AGENTS.md](https://github.com/PatriotOSS/patriot-shield/blob/main/AGENTS.md)** for the full machine-friendly setup, JSON field reference, exit codes, and pinning rules.
@@ -125,29 +120,9 @@ These checks raise the bar; they are not a proof. A static scanner cannot rule o
 
 ---
 
-## Quick Start
+## Common Commands
 
-Requires **Python 3.10+** — zero external dependencies for core scanning.
-
-```bash
-pip install patriot-shield
-```
-
-Or install from source for development:
-
-```bash
-git clone https://github.com/PatriotOSS/patriot-shield.git
-cd patriot-shield
-python -m pip install --no-deps -e .
-```
-
-Or run directly without installing:
-
-```bash
-python -m patriot_shield.cli https://huggingface.co/PatriotOSS/Patriot-Qwen4-35B-A3B-GGUF
-```
-
-### Common Commands
+For contributor/source installs: `git clone https://github.com/PatriotOSS/patriot-shield.git && cd patriot-shield && python -m pip install --no-deps -e .` (or run `python -m patriot_shield.cli <target>` directly without installing).
 
 ```bash
 # 1. Pre-download scan of a Hugging Face repository (no multi-GB weights downloaded)
