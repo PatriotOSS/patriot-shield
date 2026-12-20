@@ -8,6 +8,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.6.6] - 2026-12-19
+
+### Fixed
+- **Responsive banner on PyPI mobile:** Replaced hardcoded `width="1672" height="941"` HTML `<img>` attributes in `README.md` with standard Markdown image syntax so the banner preserves its 16:9 aspect ratio on narrow mobile screens.
+
+---
+
 ## [0.6.5] - 2026-12-19
 
 ### Changed

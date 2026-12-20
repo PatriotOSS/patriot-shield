@@ -9,7 +9,7 @@
 [![Zero Dependencies](https://img.shields.io/badge/Core_Deps-Zero_(stdlib_only)-2ea44f.svg)](https://github.com/PatriotOSS/patriot-shield/blob/main/pyproject.toml)
 [![MSAF v1.0](https://img.shields.io/badge/Report_Schema-MSAF_v1.0_%2B_SARIF_2.1-6f42c1.svg)](#msaf-v10-report-format)
 
-<img width="1672" height="941" alt="image" src="https://github.com/user-attachments/assets/de44cb8e-4d15-46a3-b0fb-971653a7fd0c" />
+![Patriot Shield](https://github.com/user-attachments/assets/de44cb8e-4d15-46a3-b0fb-971653a7fd0c)
 
 > **Public Beta (`v0.6.x`):** Patriot Shield was developed privately through `v0.5` and opened publicly at `v0.6.0`. The core zero-execution detection paths and structural invariants are live and tested, but the project is under active adversarial hardening — do not treat a clean scan as a complete guarantee. See [What Patriot Shield Cannot Prove](#what-patriot-shield-cannot-prove-honest-limitations) and [SECURITY.md](https://github.com/PatriotOSS/patriot-shield/blob/main/SECURITY.md) for responsible disclosure of parser bugs, bypasses, or resource issues.
 
@@ -47,7 +47,7 @@ You do not need to be a security engineer to use Patriot Shield. It works out of
 ```text
 $ patriot-shield https://huggingface.co/PatriotOSS/Patriot-Qwen4-35B-A3B-GGUF
 
-Patriot Shield v0.6.5 (MSAF 1.0.0)
+Patriot Shield v0.6.6 (MSAF 1.0.0)
 ====================================================================
 Target   : hf://PatriotOSS/Patriot-Qwen4-35B-A3B-GGUF@422d8ef73bc97ee0b44df6508d93ba1bc6583bf4
 Summary  : PASS - No malicious activity detected in tested scope
@@ -222,7 +222,8 @@ Tests include programmatic benign and seeded-malicious fixtures (Agent Takeout t
 - **v0.6.2:** Adversarial hardening & remote-coverage pass: bounded prefix reads for `.h5`/`.onnx` (no full-file RAM load), remote & decoy-resistant `.keras` `Lambda` JSON inspection (`PS-KRS-001`/`PS-KRS-002`), remote `.tar*`/compressed-archive visibility (`PS-ARC-001`), honest partial-scan terminal `[SCOPE]` warnings (suppressing whole-repo `Pin Cmd` when files are skipped), cross-platform ZIP backslash traversal, per-member fault isolation & oversized script capping (`PS-ZIP-008`), constant-string/nested `exec`/`eval` + null-byte/`SyntaxError`/recursion AST handling, GGUF custom-string byte budget (`PS-GGUF-014`), linear `O(N)` Jinja block tokenizer + fail-closed DoS caps across GGUF/Pickle/Jinja parsers, bounded HTTP `429`/`5xx` retry backoff, and a zero-dependency deterministic parser fuzz suite.
 - **v0.6.3:** Pre-PyPI modularization, optimization & packaging pass: split `artifact_parsers.py` into `pickle_vm.py`, `safetensors_parser.py`, `archive_parsers.py`, and `config_parsers.py` (re-exporting all public scanner functions and constants); ~3× faster `lstrip` GGUF zero-region scanning; protobuf-aware ONNX `external_data` inspection (both field orders + 10-byte length safety) and remote HTTP-Range prefix inspection for `.h5`/`.onnx` with honest prefix-only findings (`PS-KRS-003`, `PS-ONNX-002`); generalized HDF5 key+value `\uXXXX` Lambda decoding; per-request HTTP retry wait cap + HTTPS→HTTP redirect auth stripping + strict short-read checks; subprocess-isolated hard-timeout/Linux-RLIMIT fuzz runner (`scripts/fuzz_isolated.py`) + weekly CI fuzz workflow; complete CI-verified rule catalog (`docs/RULES.md`), `CHANGELOG.md`, PEP 561 `py.typed`, PEP 639 PyPI metadata, and OIDC PyPI Trusted Publishing workflow.
 - **v0.6.4:** Major adversarial hardening pass across Pickle/NumPy, GGUF (adding `NVFP4`, `Q1_0`, `Q2_0`, `F8_E4M3`, and `PTQ1_0` for 37 GGML types), linear lexer-aligned Jinja2 analysis, nested archives/polyglots, SafeTensors sniffing, RFC 9110 redirect blocking, and safer Hugging Face pinning/error reporting. Also adds [`AGENTS.md`](https://github.com/PatriotOSS/patriot-shield/blob/main/AGENTS.md) and a simpler plain-English quick start; see [CHANGELOG.md](https://github.com/PatriotOSS/patriot-shield/blob/main/CHANGELOG.md) for full details.
-- **v0.6.5 (Current):** PyPI documentation sync leading with `pip install patriot-shield` (`uvx` / `pipx run`), exact MSAF JSON paths in [`AGENTS.md`](https://github.com/PatriotOSS/patriot-shield/blob/main/AGENTS.md), and refreshed PyPI project page metadata.
+- **v0.6.5:** PyPI documentation sync leading with `pip install patriot-shield` (`uvx` / `pipx run`), exact MSAF JSON paths in [`AGENTS.md`](https://github.com/PatriotOSS/patriot-shield/blob/main/AGENTS.md), and refreshed PyPI project page metadata.
+- **v0.6.6 (Current):** Fixed responsive banner image aspect ratio on PyPI mobile by switching to standard Markdown image syntax.
 - **v0.7 (Next):** Revision-to-revision Hugging Face diffing, Cisco Model Provenance Kit lineage integration, and signed scan attestations (`cosign`/Sigstore).
 
 ---
