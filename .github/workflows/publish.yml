@@ -65,7 +65,7 @@ jobs:
   publish:
     name: Publish to PyPI (OIDC Trusted Publishing)
     needs: build
-    if: github.event_name == 'release'
+    if: github.event_name == 'release' && vars.PYPI_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -80,4 +80,4 @@ jobs:
           path: dist/
 
       - name: Publish distribution to PyPI
-        uses: pypa/gh-action-pypi-publish@v1.12.4
+        uses: pypa/gh-action-pypi-publish@v1.14.3
