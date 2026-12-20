@@ -8,6 +8,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.6.7] - 2026-12-19
+
+### Added
+- **Native zero-dependency ANSI terminal colors:** Automatically colorizes interactive TTY terminal summaries (`PASS` green, `CAUTION`/`WARNING` yellow, `DANGER`/`CRITICAL` red, cyan labels, muted gray dividers/notes) on Linux, macOS, and Windows (enabling VT processing via `ctypes`). Respects `NO_COLOR`, `CLICOLOR=0`, `TERM=dumb`, `FORCE_COLOR`, and `--no-color`, and never emits ANSI sequences into `json`, `md`, `sarif`, or written files.
+
+### Security
+- **Terminal escape sanitization:** `_sanitize_tty` neutralizes C0/DEL/C1 control characters and escape sequences in untrusted dynamic fields (`target`, `location`, `title`, `detail`, `evidence`, `remediation`, `errors`, `limitations`) so a hostile model cannot spoof terminal colors or inject CSI/OSC sequences.
+
+---
+
 ## [0.6.6] - 2026-12-19
 
 ### Fixed

@@ -47,7 +47,7 @@ You do not need to be a security engineer to use Patriot Shield. It works out of
 ```text
 $ patriot-shield https://huggingface.co/PatriotOSS/Patriot-Qwen4-35B-A3B-GGUF
 
-Patriot Shield v0.6.6 (MSAF 1.0.0)
+Patriot Shield v0.6.7 (MSAF 1.0.0)
 ====================================================================
 Target   : hf://PatriotOSS/Patriot-Qwen4-35B-A3B-GGUF@422d8ef73bc97ee0b44df6508d93ba1bc6583bf4
 Summary  : PASS - No malicious activity detected in tested scope
@@ -223,7 +223,8 @@ Tests include programmatic benign and seeded-malicious fixtures (Agent Takeout t
 - **v0.6.3:** Pre-PyPI modularization, optimization & packaging pass: split `artifact_parsers.py` into `pickle_vm.py`, `safetensors_parser.py`, `archive_parsers.py`, and `config_parsers.py` (re-exporting all public scanner functions and constants); ~3× faster `lstrip` GGUF zero-region scanning; protobuf-aware ONNX `external_data` inspection (both field orders + 10-byte length safety) and remote HTTP-Range prefix inspection for `.h5`/`.onnx` with honest prefix-only findings (`PS-KRS-003`, `PS-ONNX-002`); generalized HDF5 key+value `\uXXXX` Lambda decoding; per-request HTTP retry wait cap + HTTPS→HTTP redirect auth stripping + strict short-read checks; subprocess-isolated hard-timeout/Linux-RLIMIT fuzz runner (`scripts/fuzz_isolated.py`) + weekly CI fuzz workflow; complete CI-verified rule catalog (`docs/RULES.md`), `CHANGELOG.md`, PEP 561 `py.typed`, PEP 639 PyPI metadata, and OIDC PyPI Trusted Publishing workflow.
 - **v0.6.4:** Major adversarial hardening pass across Pickle/NumPy, GGUF (adding `NVFP4`, `Q1_0`, `Q2_0`, `F8_E4M3`, and `PTQ1_0` for 37 GGML types), linear lexer-aligned Jinja2 analysis, nested archives/polyglots, SafeTensors sniffing, RFC 9110 redirect blocking, and safer Hugging Face pinning/error reporting. Also adds [`AGENTS.md`](https://github.com/PatriotOSS/patriot-shield/blob/main/AGENTS.md) and a simpler plain-English quick start; see [CHANGELOG.md](https://github.com/PatriotOSS/patriot-shield/blob/main/CHANGELOG.md) for full details.
 - **v0.6.5:** PyPI documentation sync leading with `pip install patriot-shield` (`uvx` / `pipx run`), exact MSAF JSON paths in [`AGENTS.md`](https://github.com/PatriotOSS/patriot-shield/blob/main/AGENTS.md), and refreshed PyPI project page metadata.
-- **v0.6.6 (Current):** Fixed responsive banner image aspect ratio on PyPI mobile by switching to standard Markdown image syntax.
+- **v0.6.6:** Fixed responsive banner image aspect ratio on PyPI mobile by switching to standard Markdown image syntax.
+- **v0.6.7 (Current):** Native zero-dependency ANSI terminal colors (with `NO_COLOR`, `FORCE_COLOR`, `--no-color`, and Windows VT console support) plus untrusted control/escape sanitization in terminal output.
 - **v0.7 (Next):** Revision-to-revision Hugging Face diffing, Cisco Model Provenance Kit lineage integration, and signed scan attestations (`cosign`/Sigstore).
 
 ---

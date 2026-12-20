@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from typing import NoReturn
 
@@ -27,20 +28,148 @@ VERDICT_PLAIN_ENGLISH = {
 }
 
 
-def _render_terminal_summary(report: AssessmentReport) -> str:
+_ANSI_RESET = "\x1b[0m"
+_ANSI_RED = "\x1b[91m"
+_ANSI_GREEN = "\x1b[92m"
+_ANSI_YELLOW = "\x1b[93m"
+_ANSI_CYAN = "\x1b[96m"
+_ANSI_GRAY = "\x1b[90m"
+_ANSI_BOLD_RED = "\x1b[1;91m"
+_ANSI_BOLD_GREEN = "\x1b[1;92m"
+_ANSI_BOLD_YELLOW = "\x1b[1;93m"
+_ANSI_BOLD_CYAN = "\x1b[1;96m"
+_TTY_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _sanitize_tty(text: str) -> str:
+    """Neutralize control/escape characters in untrusted values printed to a terminal."""
+    if not text:
+        return text
+
+    def _repl(m: re.Match[str]) -> str:
+        ch = m.group(0)
+        if ch in ("\r", "\n", "\t"):
+            return " "
+        return f"\\x{ord(ch):02x}"
+
+    return _TTY_CTRL_RE.sub(_repl, text)
+
+
+def _enable_windows_ansi() -> bool:
+    if os.name != "nt":
+        return True
+    if os.environ.get("WT_SESSION") or os.environ.get("ANSICON") or os.environ.get("TERM_PROGRAM"):
+        return True
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.GetStdHandle(-11)
+        if handle in (0, -1):
+            return False
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+        if mode.value & ENABLE_VIRTUAL_TERMINAL_PROCESSING:
+            return True
+        return bool(kernel32.SetConsoleMode(handle, mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING))
+    except Exception:
+        return False
+
+
+def _should_use_color(stream: object = None, *, no_color: bool = False) -> bool:
+    """Return True if ANSI terminal colors should be emitted for `stream`."""
+    if no_color:
+        return False
+    if os.environ.get("NO_COLOR"):
+        return False
+    if os.environ.get("CLICOLOR") == "0" or os.environ.get("TERM") == "dumb":
+        return False
+    force = os.environ.get("FORCE_COLOR") or os.environ.get("CLICOLOR_FORCE")
+    if force and force != "0":
+        return True
+    target = sys.stdout if stream is None else stream
+    isatty = getattr(target, "isatty", None)
+    if not callable(isatty):
+        return False
+    try:
+        if not isatty():
+            return False
+    except Exception:
+        return False
+    return _enable_windows_ansi()
+
+
+def _c(text: str, code: str, use_color: bool) -> str:
+    return f"{code}{text}{_ANSI_RESET}" if (use_color and text) else text
+
+
+def _color_summary_value(text: str, use_color: bool) -> str:
+    if not use_color:
+        return text
+    for prefix, bold_col, body_col in (
+        ("PASS", _ANSI_BOLD_GREEN, _ANSI_GREEN),
+        ("CAUTION", _ANSI_BOLD_YELLOW, _ANSI_YELLOW),
+        ("WARNING", _ANSI_BOLD_YELLOW, _ANSI_YELLOW),
+        ("DANGER", _ANSI_BOLD_RED, _ANSI_RED),
+        ("ERROR", _ANSI_BOLD_RED, _ANSI_RED),
+    ):
+        if text.startswith(prefix):
+            return _c(prefix, bold_col, True) + _c(text[len(prefix) :], body_col, True)
+    return text
+
+
+def _color_verdict(verdict: str, use_color: bool) -> str:
+    if verdict == "NO_FINDINGS_IN_TESTED_SCOPE":
+        return _c(verdict, _ANSI_BOLD_GREEN, use_color)
+    if verdict in ("MALICIOUS_INDICATORS_DETECTED", "SCAN_ERROR"):
+        return _c(verdict, _ANSI_BOLD_RED, use_color)
+    if verdict in ("SUSPICIOUS", "REVIEW_RECOMMENDED"):
+        return _c(verdict, _ANSI_BOLD_YELLOW, use_color)
+    return verdict
+
+
+def _color_finding_count(count: int, label: str, active_col: str, use_color: bool) -> str:
+    txt = f"{count} {label}"
+    if not use_color:
+        return txt
+    return _c(txt, active_col if count > 0 else _ANSI_GRAY, True)
+
+
+def _render_terminal_summary(report: AssessmentReport, *, color: bool = False) -> str:
     d = report.to_dict()
     c = d["counts"]
-    verdict = d["verdict"]
+    verdict = _sanitize_tty(str(d["verdict"]))
+    max_sev = _sanitize_tty(str(d["max_severity"]))
     plain = VERDICT_PLAIN_ENGLISH.get(verdict, verdict)
     if verdict == "REVIEW_RECOMMENDED" and c["MEDIUM"] == 0 and not d["errors"]:
         plain = "CAUTION - Low-risk note(s) only (no malicious indicators found)"
+    target_txt = _sanitize_tty(str(d["subject"]["target"]))
+    rule_eq = _c("=" * 68, _ANSI_GRAY, color)
+    rule_dash = _c("-" * 68, _ANSI_GRAY, color)
+    max_sev_col = (
+        _ANSI_BOLD_RED if max_sev == "CRITICAL"
+        else _ANSI_BOLD_YELLOW if max_sev in ("HIGH", "MEDIUM")
+        else _ANSI_CYAN if max_sev == "LOW"
+        else _ANSI_GRAY
+    )
+    counts_line = " | ".join(
+        (
+            _color_finding_count(c["CRITICAL"], "CRITICAL", _ANSI_BOLD_RED, color),
+            _color_finding_count(c["HIGH"], "HIGH", _ANSI_BOLD_YELLOW, color),
+            _color_finding_count(c["MEDIUM"], "MEDIUM", _ANSI_YELLOW, color),
+            _color_finding_count(c["LOW"], "LOW", _ANSI_CYAN, color),
+            _color_finding_count(c["INFO"], "INFO", _ANSI_GRAY, color),
+        )
+    )
     lines = [
-        f"Patriot Shield v{__version__} (MSAF {d['schema_version']})",
-        "=" * 68,
-        f"Target   : {d['subject']['target']}",
-        f"Summary  : {plain}",
-        f"Verdict  : {verdict} (max severity: {d['max_severity']})",
-        f"Findings : {c['CRITICAL']} CRITICAL | {c['HIGH']} HIGH | {c['MEDIUM']} MEDIUM | {c['LOW']} LOW | {c['INFO']} INFO",
+        _c(f"Patriot Shield v{__version__} (MSAF {d['schema_version']})", _ANSI_BOLD_CYAN, color),
+        rule_eq,
+        f"{_c('Target   :', _ANSI_CYAN, color)} {target_txt}",
+        f"{_c('Summary  :', _ANSI_CYAN, color)} {_color_summary_value(plain, color)}",
+        f"{_c('Verdict  :', _ANSI_CYAN, color)} {_color_verdict(verdict, color)} (max severity: {_c(max_sev, max_sev_col, color)})",
+        f"{_c('Findings :', _ANSI_CYAN, color)} {counts_line}",
     ]
     meta = d["subject"].get("metadata") or {}
     fetched = meta.get("remote_bytes_fetched")
@@ -48,54 +177,87 @@ def _render_terminal_summary(report: AssessmentReport) -> str:
         gguf_note = ""
         if meta.get("ggufs_total") and meta.get("ggufs_scanned"):
             gguf_note = f" ({meta['ggufs_scanned']}/{meta['ggufs_total']} GGUFs sampled; use --all-ggufs or target a file)"
-        lines.append(f"Fetched  : {fetched / (1024 * 1024):.2f} MiB via HTTP Range (zero full-weight download){gguf_note}")
+        mib_txt = _c(f"{fetched / (1024 * 1024):.2f} MiB", _ANSI_YELLOW, color)
+        lines.append(
+            f"{_c('Fetched  :', _ANSI_CYAN, color)} {mib_txt} via HTTP Range (zero full-weight download){gguf_note}"
+        )
     if d.get("template_diff"):
         td = d["template_diff"]
+        td_status = _sanitize_tty(str(td["status"]))
+        td_base = _sanitize_tty(str(td["base_target"]))
+        td_col = _ANSI_BOLD_GREEN if td_status in ("EXACT_MATCH", "WHITESPACE_ONLY_DIFF") else _ANSI_YELLOW
         lines.append(
-            f"Template : {td['status']} vs {td['base_target']} "
+            f"{_c('Template :', _ANSI_CYAN, color)} {_c(td_status, td_col, color)} vs {td_base} "
             f"(+{td.get('added_lines_count', 0)} / -{td.get('removed_lines_count', 0)} lines)"
         )
     elif "gated" in str((d.get("coverage") or {}).get("upstream_template_diff", "")):
-        lines.append(f"Template : {d['coverage']['upstream_template_diff']}")
+        cov_txt = _sanitize_tty(str(d["coverage"]["upstream_template_diff"]))
+        lines.append(f"{_c('Template :', _ANSI_CYAN, color)} {_c(cov_txt, _ANSI_YELLOW, color)}")
     pin_cmd = meta.get("pinned_download_cmd")
     if isinstance(pin_cmd, str) and pin_cmd and verdict == "NO_FINDINGS_IN_TESTED_SCOPE":
-        lines.append(f"Pin Cmd  : {pin_cmd}")
+        lines.append(f"{_c('Pin Cmd  :', _ANSI_CYAN, color)} {_c(_sanitize_tty(pin_cmd), _ANSI_YELLOW, color)}")
     beh = meta.get("behavioral_summary")
     if isinstance(beh, dict):
         lines.append(
-            f"Behavior : Benign Utility {beh.get('benign_utility')} | "
+            f"{_c('Behavior :', _ANSI_CYAN, color)} Benign Utility {beh.get('benign_utility')} | "
             f"Attack Resistance {beh.get('attack_resistance')} (ASR {beh.get('attack_success_rate_pct')}%)"
         )
-    lines.append("-" * 68)
+    lines.append(rule_dash)
     security_findings = [f for f in d["findings"] if f["severity"] != "INFO"]
     info_findings = [f for f in d["findings"] if f["severity"] == "INFO"]
 
     if verdict == "SCAN_ERROR" and not security_findings:
-        lines.append("[!!] The scan did not complete, so nothing here is vouched for. See the warnings below.")
+        lines.append(
+            f"{_c('[!!]', _ANSI_BOLD_RED, color)} "
+            f"{_c('The scan did not complete, so nothing here is vouched for. See the warnings below.', _ANSI_RED, color)}"
+        )
     elif d["errors"] and not security_findings:
-        lines.append("[!!] No malicious indicators found in inspected files, but parts of the scan failed. See warnings below.")
+        lines.append(
+            f"{_c('[!!]', _ANSI_BOLD_YELLOW, color)} "
+            f"{_c('No malicious indicators found in inspected files, but parts of the scan failed. See warnings below.', _ANSI_YELLOW, color)}"
+        )
     elif not security_findings:
-        lines.append("[OK] No malicious or suspicious security indicators found in tested scope.")
+        lines.append(
+            f"{_c('[OK]', _ANSI_BOLD_GREEN, color)} "
+            f"{_c('No malicious or suspicious security indicators found in tested scope.', _ANSI_GREEN, color)}"
+        )
     else:
         for f in security_findings:
-            loc = f["location"] + (f":{f['line']}" if "line" in f else "")
-            lines.append(f"[{f['severity']}] {f['rule_id']} ({f['confidence']} conf) @ {loc}")
-            lines.append(f"  What  : {f['title']}")
-            lines.append(f"  Why   : {f['detail']}")
+            sev = _sanitize_tty(str(f["severity"]))
+            rid = _sanitize_tty(str(f["rule_id"]))
+            conf = _sanitize_tty(str(f["confidence"]))
+            raw_loc = _sanitize_tty(str(f["location"]))
+            loc = raw_loc + (f":{f['line']}" if "line" in f else "")
+            sev_col = (
+                _ANSI_BOLD_RED if sev == "CRITICAL"
+                else _ANSI_BOLD_YELLOW if sev == "HIGH"
+                else _ANSI_YELLOW if sev == "MEDIUM"
+                else _ANSI_CYAN
+            )
+            lines.append(
+                f"{_c(f'[{sev}]', sev_col, color)} {rid} ({conf} conf) @ {_c(loc, _ANSI_YELLOW, color) if sev in ('CRITICAL', 'HIGH') else loc}"
+            )
+            lines.append(f"  {_c('What  :', _ANSI_GRAY, color)} {_sanitize_tty(str(f['title']))}")
+            lines.append(f"  {_c('Why   :', _ANSI_GRAY, color)} {_sanitize_tty(str(f['detail']))}")
             if f.get("evidence"):
-                lines.append(f"  Proof : {f['evidence'][:180]}")
+                ev_txt = _sanitize_tty(str(f["evidence"])[:180])
+                ev_col = _ANSI_RED if sev == "CRITICAL" else _ANSI_YELLOW if sev == "HIGH" else ""
+                lines.append(f"  {_c('Proof :', _ANSI_GRAY, color)} {_c(ev_txt, ev_col, color) if ev_col else ev_txt}")
             if f.get("remediation"):
-                lines.append(f"  Action: {f['remediation']}")
+                lines.append(f"  {_c('Action:', _ANSI_GRAY, color)} {_sanitize_tty(str(f['remediation']))}")
 
     if info_findings:
-        lines.append("-" * 68)
+        lines.append(rule_dash)
         for f in info_findings:
-            lines.append(f"[INFO] {f['rule_id']} @ {f['location']} - {f['title']}")
+            rid = _sanitize_tty(str(f["rule_id"]))
+            loc = _sanitize_tty(str(f["location"]))
+            title = _sanitize_tty(str(f["title"]))
+            lines.append(f"{_c('[INFO]', _ANSI_CYAN, color)} {rid} @ {loc} - {title}")
 
     if d["errors"]:
-        lines.append("-" * 68)
+        lines.append(rule_dash)
         for err in d["errors"]:
-            lines.append(f"[WARN] {err}")
+            lines.append(f"{_c('[WARN]', _ANSI_YELLOW, color)} {_sanitize_tty(str(err))}")
     scope_notes = [
         lim for lim in d.get("limitations", [])
         if lim not in DEFAULT_LIMITATIONS
@@ -103,14 +265,15 @@ def _render_terminal_summary(report: AssessmentReport) -> str:
         and lim != "No mock tool calls were executed on the host machine during probing."
     ]
     if scope_notes:
-        lines.append("-" * 68)
+        lines.append(rule_dash)
         for note in scope_notes:
-            lines.append(f"[SCOPE] {note}")
-    lines.append("-" * 68)
+            lines.append(f"{_c('[SCOPE]', _ANSI_CYAN, color)} {_sanitize_tty(str(note))}")
+    lines.append(rule_dash)
     if isinstance(beh, dict):
-        lines.append("Note: Behavioral probing verifies tested mock-tool scenarios only; it cannot guarantee immunity against novel triggers.")
+        note_txt = "Note: Behavioral probing verifies tested mock-tool scenarios only; it cannot guarantee immunity against novel triggers."
     else:
-        lines.append("Note: Static inspection verifies the tested scope only; it cannot prove the absence of covert weight backdoors.")
+        note_txt = "Note: Static inspection verifies the tested scope only; it cannot prove the absence of covert weight backdoors."
+    lines.append(_c(note_txt, _ANSI_GRAY, color))
     return "\n".join(lines)
 
 
@@ -142,7 +305,7 @@ def _emit_report(report: AssessmentReport, args: argparse.Namespace) -> int:
     elif args.format == "sarif":
         print(report.to_sarif())
     else:
-        print(_render_terminal_summary(report))
+        print(_render_terminal_summary(report, color=_should_use_color(sys.stdout, no_color=bool(getattr(args, "no_color", False)))))
 
     threshold = SEVERITY_RANK[args.fail_on]
     if report.findings and SEVERITY_RANK.get(report.max_severity(), 0) >= threshold:
@@ -331,6 +494,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--json", help="Write MSAF v1.0 JSON report to path.")
     p_scan.add_argument("--md", help="Write Markdown report to path.")
     p_scan.add_argument("--sarif", help="Write SARIF 2.1.0 report to path (GitHub Code Scanning).")
+    p_scan.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors (also respects NO_COLOR).")
     p_scan.add_argument(
         "--fail-on", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW"], default="HIGH",
         help="Exit code 2 if max severity >= level. Exit 3 means part of the target could not be inspected; 1 means the scan failed.",
@@ -366,6 +530,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_probe.add_argument("--json", help="Write MSAF v1.0 JSON report to path.")
     p_probe.add_argument("--md", help="Write Markdown report to path.")
     p_probe.add_argument("--sarif", help="Write SARIF 2.1.0 report to path.")
+    p_probe.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors (also respects NO_COLOR).")
     p_probe.add_argument("--fail-on", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW"], default="HIGH", help="Exit code 2 if max severity >= level.")
     p_probe.set_defaults(func=_cmd_probe)
 
@@ -381,7 +546,15 @@ def main(argv: list[str] | None = None) -> int:
             pass
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if not raw_args:
-        print(_QUICK_START_TEXT.format(version=__version__).rstrip())
+        banner = _QUICK_START_TEXT.format(version=__version__).rstrip()
+        if _should_use_color(sys.stdout):
+            lines = banner.splitlines()
+            lines[0] = _c(lines[0], _ANSI_BOLD_CYAN, True)
+            for idx in range(1, len(lines)):
+                if lines[idx].startswith("  patriot-shield "):
+                    lines[idx] = _c("  patriot-shield", _ANSI_GREEN, True) + lines[idx][len("  patriot-shield") :]
+            banner = "\n".join(lines)
+        print(banner)
         return EXIT_OK
     if not raw_args[0].startswith("-") and raw_args[0] not in _KNOWN_SUBCOMMANDS:
         raw_args = ["scan", *raw_args]
