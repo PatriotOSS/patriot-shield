@@ -11,10 +11,13 @@ Patriot Shield is a zero-dependency, read-only, Python 3.10+ security scanner fo
 Choose one:
 
 ```bash
-# Install directly from GitHub
+# Install from PyPI (recommended, no git required)
+pip install patriot-shield
+
+# Or install directly from GitHub
 python -m pip install --no-deps git+https://github.com/PatriotOSS/patriot-shield.git
 
-# Install editable from a local clone
+# Or install editable from a local clone
 python -m pip install --no-deps -e .
 
 # Run without installing (from repo root)

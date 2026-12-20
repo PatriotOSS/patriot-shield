@@ -3,6 +3,7 @@
 **Zero-download, local-first security scanner for open-weight AI models (`GGUF`, `SafeTensors`, `Pickle/PyTorch`, Ollama `Modelfiles`, and Hugging Face repositories).**
 
 [![CI](https://github.com/PatriotOSS/patriot-shield/actions/workflows/ci.yml/badge.svg)](https://github.com/PatriotOSS/patriot-shield/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/patriot-shield.svg)](https://pypi.org/project/patriot-shield/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/PatriotOSS/patriot-shield/blob/main/LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://github.com/PatriotOSS/patriot-shield/blob/main/pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/Core_Deps-Zero_(stdlib_only)-2ea44f.svg)](https://github.com/PatriotOSS/patriot-shield/blob/main/pyproject.toml)
@@ -29,7 +30,7 @@ You do not need to be a security engineer to use Patriot Shield. It works out of
 
 1. **Install it once**
    ```bash
-   python -m pip install --no-deps git+https://github.com/PatriotOSS/patriot-shield.git
+   pip install patriot-shield
    ```
    Or clone it locally for development:
    ```bash
@@ -129,9 +130,15 @@ These checks raise the bar; they are not a proof. A static scanner cannot rule o
 Requires **Python 3.10+** — zero external dependencies for core scanning.
 
 ```bash
+pip install patriot-shield
+```
+
+Or install from source for development:
+
+```bash
 git clone https://github.com/PatriotOSS/patriot-shield.git
 cd patriot-shield
-pip install -e .
+python -m pip install --no-deps -e .
 ```
 
 Or run directly without installing:
